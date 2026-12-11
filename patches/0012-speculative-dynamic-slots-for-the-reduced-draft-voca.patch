@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:55:00 +0100
+Subject: [PATCH 7/9] speculative : dynamic slots for the reduced draft
+ vocabulary (--spec-draft-vocab-dyn)
+
+With --spec-draft-vocab, tokens outside the subset can never be drafted.
+--spec-draft-vocab-dyn N reserves N extra rows in the reduced LM head; the
+tokens of the context (prompt and generated text) that fall outside the
+subset are pointed at these slots, recycled oldest first, without
+rebuilding the graph. Updates are grouped (at least 16 tokens or 16 drafts
+apart) because each one synchronizes the draft context.
+
+New API llama_set_draft_vocab_ext() (reserves the slots) and
+llama_set_draft_vocab_slots() (points slots at tokens).
+---
+ common/arg.cpp         | 11 +++++
+ common/common.h        |  1 +
+ common/speculative.cpp | 92 ++++++++++++++++++++++++++++++++++++++----
+ include/llama.h        |  8 ++++
+ src/llama-context.cpp  | 57 +++++++++++++++++++++++---
+ src/llama-context.h    |  5 ++-
+ 6 files changed, 160 insertions(+), 14 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 89846e7e83e5ceac2d7668dffc9f79b7324361c2..906db425fda6089e2a1b71b6ffc4da7586a1787a 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4277,6 +4277,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.vocab_file = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_FILE"));
++    add_opt(common_arg(
++        {"--spec-draft-vocab-dyn"}, "N",
++        "draft-mtp with --spec-draft-vocab: N extra slots for tokens outside the subset that appear in the context "
++        "(prompt and generated text); they are recycled oldest first (default: 0 = disabled)",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.draft.n_vocab_dyn = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_DYN"));
+     add_opt(common_arg(
+         {"--spec-synth-len"}, "L",
+         "target mean synthetic acceptance length, including the target token (benchmarking only)",
+diff --git a/common/common.h b/common/common.h
+index 2f8cb066c04c26fdb059885d22286eb5f640f80f..83e7c2ffb9a193fb02095eba26659041d811b975 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -356,6 +356,7 @@ struct common_params_speculative_draft {
+ 
+     int32_t     n_vocab = 0;  // MTP: reduced draft vocabulary of n_vocab tokens (0 = full vocabulary)
+     std::string vocab_file;   // MTP: token ids ranked by frequency for the reduced draft vocabulary (optional)
++    int32_t     n_vocab_dyn = 0; // MTP: extra slots of the reduced draft vocabulary for tokens seen in the context
+ 
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 4cb66e843b3745ac7a745054b18489e1b677bf19..76b021dc5ed785fd8990497c6850cfdd8af723a1 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1960,7 +1960,8 @@ public:
+ // --spec-draft-vocab: draft only from a subset of the vocabulary. The LM head over the full vocabulary is most of
+ // the cost of a draft step for large vocabularies; the target verifies with the full vocabulary, so the output is
+ // unchanged and a token outside the subset only costs a rejected position.
+-static void common_speculative_mtp_set_draft_vocab(llama_context * ctx, const common_params_speculative_draft & params) {
++// returns, per token, whether it is in the subset (empty if the reduced vocabulary could not be set)
++static std::vector<uint8_t> common_speculative_mtp_set_draft_vocab(llama_context * ctx, const common_params_speculative_draft & params) {
+     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+     const int32_t n_tokens = llama_vocab_n_tokens(vocab);
+     const int32_t n_want   = std::min(params.n_vocab, n_tokens);
+@@ -2014,12 +2015,14 @@ static void common_speculative_mtp_set_draft_vocab(llama_context * ctx, const co
+         }
+     }
+ 
+-    if (llama_set_draft_vocab(ctx, ids.data(), (int32_t) ids.size())) {
+-        SPC_INF("reduced draft vocabulary: %zu of %d tokens (%d from %s + %d control/EOG)\n",
+-                ids.size(), n_tokens, n_in - n_special, source.c_str(), n_special);
+-    } else {
+-        SPC_WRN("%s", "the reduced draft vocabulary is not supported here, drafting with the full vocabulary\n");
++    if (llama_set_draft_vocab_ext(ctx, ids.data(), (int32_t) ids.size(), params.n_vocab_dyn)) {
++        SPC_INF("reduced draft vocabulary: %zu of %d tokens (%d from %s + %d control/EOG), %d dynamic slots\n",
++                ids.size(), n_tokens, n_in - n_special, source.c_str(), n_special, params.n_vocab_dyn);
++        return in;
+     }
++
++    SPC_WRN("%s", "the reduced draft vocabulary is not supported here, drafting with the full vocabulary\n");
++    return {};
+ }
+ 
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2060,6 +2063,67 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<int>                i_last;
+     std::vector<std::vector<float>> chain_h;
+ 
++    // --spec-draft-vocab-dyn: tokens of the context outside the reduced vocabulary get one of the extra slots
++    std::vector<uint8_t>     vocab_in;       // [n_vocab] 1 = in the subset or in a slot, 2 = waiting for a slot
++    std::vector<llama_token> vocab_slot_tok; // [n_slots] token of each slot (-1 = free)
++    std::vector<size_t>      vocab_scanned;  // [n_seq] context tokens already scanned
++    std::vector<llama_token> vocab_pending;
++    int32_t vocab_next_slot   = 0;
++    int32_t vocab_since_flush = 0;
++    int64_t vocab_n_assigned  = 0;
++    int64_t vocab_n_flushes   = 0;
++
++    void vocab_scan(const common_speculative_draft_params & dp, llama_seq_id seq_id) {
++        const llama_tokens & ctx_tokens = *dp.prompt;
++        if (vocab_scanned[seq_id] > ctx_tokens.size()) {
++            vocab_scanned[seq_id] = 0; // a new context
++        }
++        auto check = [&](llama_token t) {
++            if (t >= 0 && t < (llama_token) vocab_in.size() && vocab_in[t] == 0) {
++                vocab_in[t] = 2;
++                vocab_pending.push_back(t);
++            }
++        };
++        for (size_t k = vocab_scanned[seq_id]; k < ctx_tokens.size(); ++k) {
++            check(ctx_tokens[k]);
++        }
++        vocab_scanned[seq_id] = ctx_tokens.size();
++        check(dp.id_last);
++    }
++
++    // group the updates: each one synchronizes the draft context
++    void vocab_flush() {
++        const int32_t n_slots = (int32_t) vocab_slot_tok.size();
++        if (vocab_pending.empty() || (vocab_pending.size() < 16 && vocab_since_flush < 16)) {
++            vocab_since_flush++;
++            return;
++        }
++        // the most recent tokens matter most: keep at most n_slots of them
++        if ((int32_t) vocab_pending.size() > n_slots) {
++            for (size_t k = 0; k + n_slots < vocab_pending.size(); ++k) {
++                vocab_in[vocab_pending[k]] = 0;
++            }
++            vocab_pending.erase(vocab_pending.begin(), vocab_pending.end() - n_slots);
++        }
++        std::vector<int32_t> slots;
++        slots.reserve(vocab_pending.size());
++        for (const llama_token t : vocab_pending) {
++            const int32_t s = vocab_next_slot;
++            vocab_next_slot = (vocab_next_slot + 1) % n_slots;
++            if (vocab_slot_tok[s] >= 0) {
++                vocab_in[vocab_slot_tok[s]] = 0; // recycled, oldest first
++            }
++            vocab_slot_tok[s] = t;
++            vocab_in[t] = 1;
++            slots.push_back(s);
++        }
++        llama_set_draft_vocab_slots(params.ctx_dft, slots.data(), vocab_pending.data(), (int32_t) slots.size());
++        vocab_n_assigned += (int64_t) slots.size();
++        vocab_n_flushes++;
++        vocab_pending.clear();
++        vocab_since_flush = 0;
++    }
++
+     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
+     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
+     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+@@ -2091,7 +2155,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
+ 
+         if (this->params.n_vocab > 0) {
+-            common_speculative_mtp_set_draft_vocab(ctx_dft, this->params);
++            vocab_in = common_speculative_mtp_set_draft_vocab(ctx_dft, this->params);
++            if (!vocab_in.empty() && this->params.n_vocab_dyn > 0) {
++                vocab_slot_tok.assign(this->params.n_vocab_dyn, -1);
++                vocab_scanned.assign(n_seq, 0);
++            }
+         }
+         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
+         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
+@@ -2475,6 +2543,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        // --spec-draft-vocab-dyn: tokens of the context outside the subset get a slot before drafting
++        if (!vocab_slot_tok.empty()) {
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (drafting[seq_id] && dparams[seq_id].prompt) {
++                    vocab_scan(dparams[seq_id], seq_id);
++                }
++            }
++            vocab_flush();
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+diff --git a/include/llama.h b/include/llama.h
+index 2fd6027ac8baf7ada4c628d8c10e88f1d5992eda..7b92e1a88a0fd7b8a532eada5338842213bed3f3 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1233,6 +1233,14 @@ extern "C" {
+     // Returns false if it cannot be used, the full vocabulary is then kept.
+     LLAMA_API bool llama_set_draft_vocab(struct llama_context * ctx, const llama_token * ids, int32_t n_ids);
+ 
++    // Same, reserving n_extra additional rows ("slots") that can be pointed at any token later with
++    // llama_set_draft_vocab_slots() without rebuilding the graph (e.g. tokens of the prompt outside the subset).
++    // An unused slot repeats the first selected token.
++    LLAMA_API bool llama_set_draft_vocab_ext(struct llama_context * ctx, const llama_token * ids, int32_t n_ids, int32_t n_extra);
++
++    // Point the slots[i] (0 <= slot < n_extra) at the tokens ids[i]: their LM head rows are copied next to the others.
++    LLAMA_API bool llama_set_draft_vocab_slots(struct llama_context * ctx, const int32_t * slots, const llama_token * ids, int32_t n);
++
+     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
+     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3a4d5e65f00e345d2a0445c8ab84690e5e480459..9a607d5533a792dc78298e16610cdc95eb07266f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1707,9 +1707,12 @@ bool llama_context::supports_state_row() const {
+     return false;
+ }
+ 
+-bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
++bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids, int32_t n_extra) {
+     synchronize();
+ 
++    draft_head_n_base  = 0;
++    draft_head_n_extra = 0;
++
+     draft_head_w   = nullptr;
+     draft_head_d2t = nullptr;
+     draft_head_src = nullptr;
+@@ -1760,6 +1763,7 @@ bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
+     if (n_sel >= n_rows) {
+         return true; // nothing to reduce
+     }
++    const int64_t n_ext = std::max<int64_t>(0, std::min<int64_t>(n_extra, n_rows - n_sel));
+ 
+     ggml_init_params params = {
+         /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+@@ -1768,8 +1772,8 @@ bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
+     };
+     ctx_draft_vocab.reset(ggml_init(params));
+ 
+-    ggml_tensor * w   = ggml_new_tensor_2d(ctx_draft_vocab.get(), head->type, head->ne[0], n_sel);
+-    ggml_tensor * d2t = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I64, n_sel);
++    ggml_tensor * w   = ggml_new_tensor_2d(ctx_draft_vocab.get(), head->type, head->ne[0], n_sel + n_ext);
++    ggml_tensor * d2t = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I64, n_sel + n_ext);
+     ggml_set_name(w,   "draft_head_w");
+     ggml_set_name(d2t, "draft_head_d2t");
+ 
+@@ -1783,7 +1787,7 @@ bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
+ 
+     // gather the rows, one read per run of consecutive ids
+     const size_t row_size = head->nb[1];
+-    std::vector<uint8_t> rows((size_t) n_sel * row_size);
++    std::vector<uint8_t> rows((size_t) (n_sel + n_ext) * row_size);
+     for (int64_t i = 0; i < n_sel; ) {
+         int64_t j = i + 1;
+         while (j < n_sel && sel[j] == sel[j - 1] + 1) {
+@@ -1792,22 +1796,55 @@ bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
+         ggml_backend_tensor_get(head, rows.data() + (size_t) i * row_size, (size_t) sel[i] * row_size, (size_t) (j - i) * row_size);
+         i = j;
+     }
++    // unused slots repeat the first token: the scatter then writes the same value twice
++    for (int64_t k = 0; k < n_ext; ++k) {
++        memcpy(rows.data() + (size_t) (n_sel + k) * row_size, rows.data(), row_size);
++    }
+     ggml_backend_tensor_set(w, rows.data(), 0, rows.size());
+ 
+     std::vector<int64_t> map(sel.begin(), sel.end());
++    map.resize(n_sel + n_ext, sel.front());
+     ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+ 
++    draft_head_n_base  = n_sel;
++    draft_head_n_extra = n_ext;
++
+     draft_head_w   = w;
+     draft_head_d2t = d2t;
+     draft_head_src = head;
+ 
+-    LLAMA_LOG_INFO("%s: reduced draft vocabulary: %lld of %lld tokens, LM head %s %.2f MiB -> %.2f MiB (%s)\n", __func__,
+-            (long long) n_sel, (long long) n_rows, ggml_type_name(head->type),
++    LLAMA_LOG_INFO("%s: reduced draft vocabulary: %lld of %lld tokens + %lld slots, LM head %s %.2f MiB -> %.2f MiB (%s)\n", __func__,
++            (long long) n_sel, (long long) n_rows, (long long) n_ext, ggml_type_name(head->type),
+             ggml_nbytes(head)/1024.0/1024.0, ggml_nbytes(w)/1024.0/1024.0, buft_name.c_str());
+ 
+     return true;
+ }
+ 
++bool llama_context::set_draft_vocab_slots(const int32_t * slots, const llama_token * ids, int32_t n) {
++    if (draft_head_w == nullptr || draft_head_n_extra == 0 || n <= 0) {
++        return false;
++    }
++
++    synchronize();
++
++    const ggml_tensor * head = draft_head_src;
++    const size_t row_size = head->nb[1];
++    std::vector<uint8_t> row(row_size);
++    for (int32_t i = 0; i < n; ++i) {
++        const int64_t slot = slots[i];
++        const int64_t id   = ids[i];
++        if (slot < 0 || slot >= draft_head_n_extra || id < 0 || id >= head->ne[1]) {
++            continue;
++        }
++        const int64_t r = draft_head_n_base + slot;
++        ggml_backend_tensor_get(head, row.data(), (size_t) id * row_size, row_size);
++        ggml_backend_tensor_set(draft_head_w, row.data(), (size_t) r * row_size, row_size);
++        ggml_backend_tensor_set(draft_head_d2t, &id, (size_t) r * sizeof(int64_t), sizeof(int64_t));
++    }
++
++    return true;
++}
++
+ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+@@ -4918,6 +4955,14 @@ bool llama_set_draft_vocab(llama_context * ctx, const llama_token * ids, int32_t
+     return ctx->set_draft_vocab(ids, n_ids);
+ }
+ 
++bool llama_set_draft_vocab_ext(llama_context * ctx, const llama_token * ids, int32_t n_ids, int32_t n_extra) {
++    return ctx->set_draft_vocab(ids, n_ids, n_extra);
++}
++
++bool llama_set_draft_vocab_slots(llama_context * ctx, const int32_t * slots, const llama_token * ids, int32_t n) {
++    return ctx->set_draft_vocab_slots(slots, ids, n);
++}
++
+ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 0085b11609ce4265d6bb117354b681f0ccabbac8..ec4c69a5f5824e581cdf3ce4bace8358710a0743 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -139,7 +139,8 @@ struct llama_context {
+     bool supports_state_row() const;
+ 
+     // MTP context: reduced draft vocabulary, see llama_set_draft_vocab()
+-    bool set_draft_vocab(const llama_token * ids, int32_t n_ids);
++    bool set_draft_vocab(const llama_token * ids, int32_t n_ids, int32_t n_extra = 0);
++    bool set_draft_vocab_slots(const int32_t * slots, const llama_token * ids, int32_t n);
+     void set_nextn_layer_offset(int32_t offset);
+     void set_causal_attn(bool value);
+ 
+@@ -496,6 +497,8 @@ private:
+     ggml_tensor *           draft_head_w   = nullptr; // [n_embd, n_ids], same type as the LM head
+     ggml_tensor *           draft_head_d2t = nullptr; // [n_ids] I64, target token id of each row
+     const ggml_tensor *     draft_head_src = nullptr; // the LM head the rows come from
++    int64_t                 draft_head_n_base  = 0;   // rows of the fixed subset, the slots follow them
++    int64_t                 draft_head_n_extra = 0;
+     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
+     ggml_backend_t          h_nextn_backend = nullptr;
+     ggml_backend_event_ptr  ev_h_nextn_written;

@@ -1,0 +1,16 @@
+# Order in which the patches are applied (one per line, '#' = comment).
+# Base: llama.cpp tag b13190 (commit e43fe3ba5c48839c749b328a44ea35cd85ce93df)
+#
+# 1. small fix, independent
+0001-speculative-draft-mtp-honours-the-per-call-draft-lim.patch
+# 2-4. AMRF: Adaptive MTP Rejection Feedback (adaptive draft depth)
+0002-common-add-the-AMRF-adaptive-draft-depth-controller.patch
+0003-speculative-apply-the-AMRF-depth-cap-to-draft-mtp-an.patch
+0004-server-report-the-exact-draft-verification-result-AM.patch
+# 5-7. MTP pipeline: profiling and reduced draft vocabulary
+0010-speculative-add-MTP-profiling-counters-spec-draft-pr.patch
+0011-speculative-reduced-draft-vocabulary-for-draft-mtp-s.patch
+0012-speculative-dynamic-slots-for-the-reduced-draft-voca.patch
+# 8-9. PLEP: scheduler profiling and prefetch of host weights (experimental)
+0020-ggml-backend-scheduler-profiling-of-the-split-inputs.patch
+0021-ggml-backend-vulkan-llama-prefetch-the-host-weights-.patch

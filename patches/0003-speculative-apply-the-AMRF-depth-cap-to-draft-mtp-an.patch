@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:32:00 +0100
+Subject: [PATCH 3/9] speculative : apply the AMRF depth cap to draft-mtp and
+ draft-simple
+
+When --spec-draft-adaptive is enabled, common_speculative_draft asks the
+controller of each draft-mtp/draft-simple implementation for the depth cap
+of every drafting sequence and passes it in the new
+common_speculative_draft_params::n_max_adaptive field (-1 = disabled). Both
+drafters stop at the cap inside their loop, so the skipped positions cost
+neither draft decodes nor target verification rows.
+
+The verification result is reported with the new
+common_speculative_feedback(spec, seq_id, n_draft, n_accepted). With the
+option disabled no drafter code path changes.
+---
+ common/speculative.cpp | 76 ++++++++++++++++++++++++++++++++++++++++--
+ common/speculative.h   |  7 ++++
+ 2 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index af124ebe44ceebdbbf13ba54b8343a40121e0231..8245c60c995638f4686b7ceebeba1a8d9dcd9cb0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -439,7 +439,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                 }
+ 
+                 if ((params.n_max <= (int) result.size()) ||
+-                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
++                    (dp.n_max > 0 && dp.n_max <= (int) result.size()) ||
++                    (dp.n_max_adaptive > 0 && dp.n_max_adaptive <= (int) result.size())) { // AMRF depth cap
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2388,7 +2389,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // also honour the per-call limit (remaining context / n_predict), like draft-simple: drafting past it
+                 // only costs draft decodes whose tokens are truncated afterwards by common_speculative_draft
+                 if (params.n_max <= (int) result.size() ||
+-                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
++                    (dp.n_max > 0 && dp.n_max <= (int) result.size()) ||
++                    (dp.n_max_adaptive > 0 && dp.n_max_adaptive <= (int) result.size())) { // AMRF depth cap
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2920,6 +2922,9 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    // AMRF: adaptive depth controller per implementation (same index as impls, nullptr = not adaptive)
++    std::vector<std::unique_ptr<common_speculative_adaptive>> adaptive = {};
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -3548,6 +3553,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
+     }
+ 
++    // AMRF: only the drafters that generate one position per step can skip the positions they do not draft
++    result->adaptive.resize(result->impls.size());
++    if (params.adaptive.enabled) {
++        const auto & ap = params.adaptive;
++        for (size_t i = 0; i < result->impls.size(); ++i) {
++            const auto & impl = result->impls[i];
++            if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) {
++                continue;
++            }
++            result->adaptive[i] = std::make_unique<common_speculative_adaptive>(ap, impl->n_max, n_seq);
++            SPC_INF("adaptive draft depth (AMRF) for %s: depth %d..%d, window = %d, threshold = %.2f, hyst = %.2f, "
++                    "block = %d, probe = %d, warmup = %d\n",
++                    common_speculative_type_to_str(impl->type).c_str(), std::min(ap.n_min, impl->n_max), impl->n_max,
++                    ap.window, (double) ap.threshold, (double) ap.hyst, ap.block, ap.probe, ap.warmup);
++        }
++    }
++
+     return result.release();
+ }
+ 
+@@ -3578,6 +3600,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         impl->begin(seq_id, prompt);
+         impl->n_call_begin++;
+     }
++
++    for (auto & ctl : spec->adaptive) {
++        if (ctl) {
++            ctl->begin(seq_id); // AMRF
++        }
++    }
+ }
+ 
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+@@ -3617,13 +3645,26 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
+-    for (auto & impl : spec->impls) {
++    for (size_t i_impl = 0; i_impl < spec->impls.size(); ++i_impl) {
++        auto & impl = spec->impls[i_impl];
++
++        // AMRF: depth cap for the sequences that this implementation is going to draft
++        auto * ctl = i_impl < spec->adaptive.size() ? spec->adaptive[i_impl].get() : nullptr;
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
++            auto & dp = dparams[seq_id];
++            dp.n_max_adaptive = (ctl && dp.drafting) ? ctl->cap(seq_id) : -1;
++        }
++
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+             impl->draft(dparams);
+             impl->n_call_draft++;
+         }
+ 
++        for (auto & dp : dparams) {
++            dp.n_max_adaptive = -1;
++        }
++
+         int n_drafting = 0;
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+@@ -3720,6 +3761,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+     }
+ }
+ 
++void common_speculative_feedback(common_speculative * spec, llama_seq_id seq_id, uint16_t n_draft, uint16_t n_accepted) {
++    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size()) {
++        return;
++    }
++
++    const common_speculative_impl * impl = spec->impl_last[seq_id];
++    if (impl == nullptr) {
++        return;
++    }
++
++    for (size_t i = 0; i < spec->impls.size() && i < spec->adaptive.size(); ++i) {
++        if (spec->impls[i].get() == impl) {
++            if (spec->adaptive[i]) {
++                spec->adaptive[i]->feedback(seq_id, n_draft, n_accepted);
++            }
++            break;
++        }
++    }
++}
++
+ // TODO: support the case of more than one speculative implementations having a state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+     if (spec == nullptr) {
+@@ -3789,4 +3850,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
+                 str_stats.c_str(),
+                 str_perf.c_str());
+     }
++
++    for (size_t i = 0; i < spec->adaptive.size(); ++i) {
++        if (!spec->adaptive[i]) {
++            continue;
++        }
++        for (const auto & line : spec->adaptive[i]->stats()) {
++            SPC_INF("AMRF %s %s\n", common_speculative_type_to_str(spec->impls[i]->type).c_str(), line.c_str());
++        }
++    }
+ }
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f356096c5e54352783ad279ed3fba96819..fd0d780d44ef8ee3e2a1909f28cd0e16dde4c7d2 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -79,6 +79,9 @@ struct common_speculative_draft_params {
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // AMRF: adaptive depth cap set by common_speculative_draft for the drafter being called (-1 disabled)
++    int32_t n_max_adaptive = -1;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+@@ -95,6 +98,10 @@ void common_speculative_draft(common_speculative * spec);
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
++// AMRF: exact verification result of the last draft of seq_id (n_draft proposed, n_accepted accepted)
++// call it once per verified draft, not for the re-evaluation of a draft restored from a checkpoint
++void common_speculative_feedback(common_speculative * spec, llama_seq_id seq_id, uint16_t n_draft, uint16_t n_accepted);
++
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

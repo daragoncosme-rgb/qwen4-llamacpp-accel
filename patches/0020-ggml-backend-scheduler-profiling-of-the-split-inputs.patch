@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:00:00 +0100
+Subject: [PATCH 8/9] ggml-backend : scheduler profiling of the split inputs
+ (GGML_SCHED_PROFILE)
+
+GGML_SCHED_PROFILE=1 accumulates, per backend, the number of splits and the
+host time spent copying the split inputs, copying the weights kept in host
+memory (op offload, including the copy callback) with their size, and
+launching the split compute. GGML_SCHED_PROFILE=2 also synchronizes after
+each split, so the compute time is real but the overlap between backends is
+lost. A summary is logged every 256 graphs and when the scheduler is freed.
+
+No change when the variable is not set.
+---
+ ggml/src/ggml-backend.cpp | 83 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 82 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 815e64574fae5063c1f129d67ae25a6899008be2..0b0cff526a04007ba5b4c85bbb0f2d00bee89b31 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1261,6 +1261,23 @@ struct ggml_backend_sched {
+ 
+     bool op_offload;
+ 
++    // GGML_SCHED_PROFILE: 1 = time and bytes of the split inputs per backend, 2 = also synchronize after each split
++    // (the time of each split then includes its compute, but the overlap between backends is lost)
++    int profile;
++    struct {
++        int64_t n_splits;
++        int64_t t_inputs_us;   // copies of the inputs that are not host weights, including the waits
++        int64_t t_weights_us;  // copies of the host weights (op offload), including the waits and the copy callback
++        int64_t t_compute_us;  // graph_compute_async (with profile 2: until the split is done)
++        int64_t n_weights;     // host weights copied
++        int64_t bytes_weights; // ... their size (with the copy callback, e.g. MoE, only the used part is copied)
++        int64_t n_weights_cb;  // ... of them handled by the copy callback
++    } prof[GGML_SCHED_MAX_BACKENDS];
++    int64_t prof_n_graphs;
++    int64_t prof_t_us;
++    char    prof_names[GGML_SCHED_MAX_BACKENDS][32]; // the backends may be freed before the scheduler
++    bool    prof_copy_by_callback; // set by ggml_backend_sched_copy_input when the copy callback handled the copy
++
+     int debug;
+ 
+     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
+@@ -2270,6 +2287,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++        sched->prof_copy_by_callback = true;
+         return false;
+     }
+ 
+@@ -2348,6 +2366,25 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+     }
+ }
+ 
++static void ggml_backend_sched_print_profile(ggml_backend_sched_t sched) {
++    if (sched->profile <= 0 || sched->prof_n_graphs == 0) {
++        return;
++    }
++    GGML_LOG_INFO("%s: %lld graphs, %.1f ms (profile level %d)\n", __func__,
++            (long long) sched->prof_n_graphs, sched->prof_t_us/1000.0, sched->profile);
++    for (int b = 0; b < sched->n_backends; b++) {
++        const auto & p = sched->prof[b];
++        if (p.n_splits == 0) {
++            continue;
++        }
++        GGML_LOG_INFO("%s:   %-12s splits = %7lld | inputs %9.1f ms | host weights %9.1f ms, %6lld copies (%lld by callback), %10.1f MiB"
++                      " (%.2f GiB/s) | compute %9.1f ms\n", __func__,
++                sched->prof_names[b], (long long) p.n_splits, p.t_inputs_us/1000.0,
++                p.t_weights_us/1000.0, (long long) p.n_weights, (long long) p.n_weights_cb, p.bytes_weights/1024.0/1024.0,
++                p.t_weights_us > 0 ? (p.bytes_weights/1073741824.0)/(p.t_weights_us/1e6) : 0.0, p.t_compute_us/1000.0);
++    }
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+@@ -2369,6 +2406,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        const bool    prof = sched->profile > 0;
++        const int64_t t_split0 = prof ? ggml_time_us() : 0;
++
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         bool host_read_pending = false;
+@@ -2385,12 +2425,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++        const int64_t t_split1 = prof ? ggml_time_us() : 0;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++                sched->prof_copy_by_callback = false;
+                 ggml_backend_sched_copy_input(sched, split, input_id);
++                if (prof) {
++                    auto & p = sched->prof[split_backend_id];
++                    p.n_weights++;
++                    if (sched->prof_copy_by_callback) {
++                        p.n_weights_cb++; // partial copy, size unknown here
++                    } else {
++                        p.bytes_weights += ggml_nbytes(input);
++                    }
++                }
+             }
+         }
++        const int64_t t_split2 = prof ? ggml_time_us() : 0;
+ 
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+@@ -2431,6 +2483,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        if (prof) {
++            if (sched->profile > 1) {
++                ggml_backend_synchronize(split_backend);
++            }
++            auto & p = sched->prof[split_backend_id];
++            const int64_t t_split3 = ggml_time_us();
++            p.n_splits++;
++            p.t_inputs_us  += t_split1 - t_split0;
++            p.t_weights_us += t_split2 - t_split1;
++            p.t_compute_us += t_split3 - t_split2;
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+@@ -2514,6 +2578,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+     sched->op_offload = op_offload;
+ 
++    const char * GGML_SCHED_PROFILE = getenv("GGML_SCHED_PROFILE");
++    sched->profile = GGML_SCHED_PROFILE ? atoi(GGML_SCHED_PROFILE) : 0;
++    for (int b = 0; b < n_backends; b++) {
++        snprintf(sched->prof_names[b], sizeof(sched->prof_names[b]), "%s", ggml_backend_name(backends[b]));
++    }
++
+     ggml_backend_sched_reset(sched);
+ 
+     return sched;
+@@ -2523,6 +2593,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     if (sched == NULL) {
+         return;
+     }
++    ggml_backend_sched_print_profile(sched);
+     for (int b = 0; b < sched->n_backends; b++) {
+         for (int c = 0; c < sched->n_copies; c++) {
+             ggml_backend_event_free(sched->events[b][c]);
+@@ -2631,7 +2702,17 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+         }
+     }
+ 
+-    return ggml_backend_sched_compute_splits(sched);
++    if (sched->profile <= 0) {
++        return ggml_backend_sched_compute_splits(sched);
++    }
++
++    const int64_t t0 = ggml_time_us();
++    const enum ggml_status res = ggml_backend_sched_compute_splits(sched);
++    sched->prof_t_us += ggml_time_us() - t0;
++    if (++sched->prof_n_graphs % 256 == 0) {
++        ggml_backend_sched_print_profile(sched);
++    }
++    return res;
+ }
+ 
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

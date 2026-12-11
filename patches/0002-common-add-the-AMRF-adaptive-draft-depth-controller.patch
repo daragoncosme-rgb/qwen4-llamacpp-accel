@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:31:00 +0100
+Subject: [PATCH 2/9] common : add the AMRF adaptive draft depth controller
+
+Adaptive MTP Rejection Feedback (AMRF): a small host-only controller that
+learns, per sequence, the conditional acceptance of each draft position
+(EMA, warm start) and picks the deepest position whose unconditional
+acceptance probability P_d = a_1*...*a_d stays above a threshold, with
+hysteresis, block-wise decisions, warmup and periodic probes of the next
+position so that the depth can recover.
+
+New options (disabled by default): --spec-draft-adaptive,
+--spec-draft-adaptive-{window,threshold,hyst,n-min,block,probe,warmup}.
+Includes a simulation test (test-speculative-adaptive).
+---
+ common/CMakeLists.txt               |   2 +
+ common/arg.cpp                      |   1 +
+ common/common.h                     |   4 +
+ common/speculative-adaptive.cpp     | 276 ++++++++++++++++++++++++++++
+ common/speculative-adaptive.h       |  94 ++++++++++
+ tests/CMakeLists.txt                |   1 +
+ tests/test-speculative-adaptive.cpp | 119 ++++++++++++
+ 7 files changed, 497 insertions(+)
+ create mode 100644 common/speculative-adaptive.cpp
+ create mode 100644 common/speculative-adaptive.h
+ create mode 100644 tests/test-speculative-adaptive.cpp
+
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..8749fca244d8c8874fc91796e1ad09af7be710e7 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -111,6 +111,8 @@ add_library(${TARGET}
+     sampling.h
+     speculative.cpp
+     speculative.h
++    speculative-adaptive.cpp
++    speculative-adaptive.h
+     subproc.cpp
+     subproc.h
+     trie.cpp
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bd8b7c4e9db87a1455bfea1279622443a94a5d11..1b1fbc0e1ddf620d6ca4f4f26c20dfad8c288aef 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4303,6 +4303,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.p_min = std::stof(value);
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
++    common_speculative_adaptive_add_args(add_opt); // AMRF
+     add_opt(common_arg(
+         {"--spec-draft-backend-sampling"},
+         {"--no-spec-draft-backend-sampling"},
+diff --git a/common/common.h b/common/common.h
+index 6f13389fd8fe98c05967aa1bd8c5b178e398ef97..cac7487ced1640cea0e028621b8ce9ed79e9ab06 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -396,6 +396,8 @@ struct common_params_speculative_ngram_cache {
+     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
+ };
+ 
++#include "speculative-adaptive.h" // AMRF
++
+ struct common_params_speculative {
+     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+ 
+@@ -412,6 +414,8 @@ struct common_params_speculative {
+ 
+     common_params_speculative_ngram_cache ngram_cache;
+ 
++    common_params_speculative_adaptive adaptive; // AMRF: adaptive draft depth
++
+     bool has_dft() const {
+         return !draft.mparams.empty();
+     }
+diff --git a/common/speculative-adaptive.cpp b/common/speculative-adaptive.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..733ad1522166a881309067d062e14ff47660bdce
+--- /dev/null
++++ b/common/speculative-adaptive.cpp
+@@ -0,0 +1,276 @@
++// Adaptive MTP Rejection Feedback (AMRF) - see speculative-adaptive.h
++
++#include "speculative-adaptive.h"
++
++#include "arg.h"
++#include "common.h"
++#include "log.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <stdexcept>
++
++common_speculative_adaptive::common_speculative_adaptive(
++        const common_params_speculative_adaptive & params, int32_t n_max, uint32_t n_seq)
++    : params_(params), n_max_(std::max(1, n_max)) {
++    params_.window = std::max(1, params_.window);
++    params_.block  = std::max(1, params_.block);
++    params_.probe  = std::max(0, params_.probe);
++    params_.warmup = std::max(0, params_.warmup);
++    params_.n_min  = std::clamp(params_.n_min, 1, n_max_);
++
++    alpha_ = 2.0f / (float) (params_.window + 1);
++
++    seqs_.resize(n_seq);
++    for (auto & s : seqs_) {
++        s.depth       = n_max_;
++        s.warmup_left = params_.warmup;
++        s.ema.assign(n_max_, 0.0f);
++        s.n_obs.assign(n_max_, 0);
++        s.n_at_depth.assign(n_max_ + 1, 0);
++    }
++}
++
++void common_speculative_adaptive::begin(int32_t seq_id) {
++    if (seq_id < 0 || seq_id >= (int32_t) seqs_.size()) {
++        return;
++    }
++
++    // the context changed: start again from the maximum depth, the EMAs of the previous generation act as prior
++    auto & s = seqs_[seq_id];
++    s.depth          = n_max_;
++    s.warmup_left    = params_.warmup;
++    s.since_decision = 0;
++    s.since_probe    = 0;
++    s.probing        = false;
++}
++
++int32_t common_speculative_adaptive::cap(int32_t seq_id) {
++    if (seq_id < 0 || seq_id >= (int32_t) seqs_.size()) {
++        return n_max_;
++    }
++
++    auto & s = seqs_[seq_id];
++    s.probing = false;
++
++    if (s.warmup_left > 0) {
++        return n_max_;
++    }
++
++    // exploration: the position right after the current depth is never observed while the depth is reduced,
++    // so from time to time draft it to refresh its statistics (this is what allows the depth to recover)
++    if (params_.probe > 0 && s.depth < n_max_ && s.since_probe >= params_.probe) {
++        s.probing     = true;
++        s.since_probe = 0;
++        s.n_probes++;
++        return s.depth + 1;
++    }
++
++    return s.depth;
++}
++
++void common_speculative_adaptive::feedback(int32_t seq_id, int32_t n_draft, int32_t n_accepted) {
++    if (seq_id < 0 || seq_id >= (int32_t) seqs_.size() || n_draft <= 0) {
++        return;
++    }
++
++    auto & s = seqs_[seq_id];
++
++    n_draft    = std::min(n_draft, n_max_);
++    n_accepted = std::clamp(n_accepted, 0, n_draft);
++
++    // conditional observations: 1..k accepted, k+1 rejected, the rest not reached
++    const int64_t n_obs_full = 2*params_.window;
++    for (int32_t j = 0; j <= n_accepted && j < n_draft; ++j) {
++        const float x = j < n_accepted ? 1.0f : 0.0f;
++
++        // warm start: plain running mean for the first observations, EMA afterwards
++        const float a = std::max(alpha_, 1.0f / (float) (std::min(s.n_obs[j], n_obs_full) + 1));
++
++        s.ema[j] += a * (x - s.ema[j]);
++        s.n_obs[j]++;
++    }
++
++    s.n_cycles++;
++    s.n_drafted  += n_draft;
++    s.n_accepted += n_accepted;
++    s.n_at_depth[n_draft]++;
++
++    if (!s.probing) {
++        s.since_probe++;
++    }
++    s.probing = false;
++
++    if (s.warmup_left > 0) {
++        s.warmup_left--;
++        return;
++    }
++
++    if (++s.since_decision >= params_.block) {
++        s.since_decision = 0;
++        decide(seq_id, s);
++    }
++}
++
++float common_speculative_adaptive::p_uncond(const seq_state & s, int32_t d, bool upper) const {
++    // a position needs a minimum of observations before it can drive a decision
++    const int64_t n_obs_min = std::max(4, params_.window / 4);
++
++    float p = 1.0f;
++    for (int32_t j = 0; j < d; ++j) {
++        if (s.n_obs[j] < n_obs_min) {
++            // P_d = a_1 * ... * a_d never grows with d: the product of the observed prefix is an upper bound,
++            // which is enough to shrink (deep positions are rarely reached when the acceptance is low)
++            return upper && j > 0 ? p : -1.0f;
++        }
++        p *= s.ema[j];
++    }
++
++    return p;
++}
++
++void common_speculative_adaptive::decide(int32_t seq_id, seq_state & s) {
++    const int32_t d = s.depth;
++
++    const float p_cur  = p_uncond(s, d, /*upper*/ true);   // shrinking only needs an upper bound
++    const float p_next = d < n_max_ ? p_uncond(s, d + 1, /*upper*/ false) : -1.0f; // growing needs real data
++
++    // one step per decision block: progressive changes, no oscillation inside a block
++    if (d > params_.n_min && p_cur >= 0.0f && p_cur < params_.threshold - params_.hyst) {
++        s.depth = d - 1;
++    } else if (d < n_max_ && p_next >= params_.threshold + params_.hyst) {
++        s.depth = d + 1;
++    }
++
++    if (s.depth != d) {
++        s.n_changes++;
++        LOG_DBG("spec adaptive: seq %d depth %d -> %d (P_%d = %.3f, P_%d = %.3f)\n",
++                seq_id, d, s.depth, d, (double) p_cur, d + 1, (double) p_next);
++    }
++}
++
++std::vector<std::string> common_speculative_adaptive::stats() const {
++    std::vector<std::string> res;
++
++    for (size_t i = 0; i < seqs_.size(); ++i) {
++        const auto & s = seqs_[i];
++        if (s.n_cycles == 0) {
++            continue;
++        }
++
++        std::string cond, uncond, hist;
++        float p = 1.0f;
++        for (int32_t j = 0; j < n_max_; ++j) {
++            p *= s.ema[j];
++            cond   += string_format("%s%.3f", j ? ", " : "", (double) s.ema[j]);
++            uncond += string_format("%s%.3f", j ? ", " : "", s.n_obs[j] > 0 ? (double) p : 0.0);
++        }
++        for (int32_t d = 1; d <= n_max_; ++d) {
++            hist += string_format("%s%" PRId64, d > 1 ? ", " : "", s.n_at_depth[d]);
++        }
++
++        res.push_back(string_format(
++                "seq %zu: depth = %d/%d, cycles = %" PRId64 ", drafted = %" PRId64 ", accepted = %" PRId64 " (%.1f%%), "
++                "mean acc len = %.2f, probes = %" PRId64 ", depth changes = %" PRId64 ", "
++                "cond acc/pos = (%s), P acc/pos = (%s), cycles per draft len 1..%d = (%s)",
++                i, s.depth, n_max_, s.n_cycles, s.n_drafted, s.n_accepted,
++                s.n_drafted > 0 ? 100.0 * (double) s.n_accepted / (double) s.n_drafted : 0.0,
++                1.0 + (double) s.n_accepted / (double) s.n_cycles,
++                s.n_probes, s.n_changes, cond.c_str(), uncond.c_str(), n_max_, hist.c_str()));
++    }
++
++    return res;
++}
++
++//
++// command line arguments
++//
++
++void common_speculative_adaptive_add_args(const std::function<void(common_arg)> & add_opt) {
++    const common_params_speculative_adaptive def;
++    const std::initializer_list<llama_example> examples = { LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI };
++
++    add_opt(common_arg(
++        {"--spec-draft-adaptive"},
++        {"--no-spec-draft-adaptive"},
++        string_format("adapt the draft depth of draft-mtp/draft-simple to the measured acceptance per position (AMRF) "
++                      "(default: %s)", def.enabled ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.speculative.adaptive.enabled = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-window"}, "N",
++        string_format("AMRF: EMA window, in observations, of the acceptance per draft position (default: %d)", def.window),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.window = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_WINDOW"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-threshold"}, "P",
++        string_format("AMRF: keep drafting position d while the probability that it is accepted is at least P (default: %.2f)",
++                      (double) def.threshold),
++        [](common_params & params, const std::string & value) {
++            const float v = std::stof(value);
++            if (!(v >= 0.0f && v <= 1.0f)) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.threshold = v;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_THRESHOLD"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-hyst"}, "P",
++        string_format("AMRF: hysteresis around the threshold (default: %.2f)", (double) def.hyst),
++        [](common_params & params, const std::string & value) {
++            const float v = std::stof(value);
++            if (!(v >= 0.0f && v < 1.0f)) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.hyst = v;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_HYST"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-n-min"}, "N",
++        string_format("AMRF: minimum draft depth, the maximum is --spec-draft-n-max (default: %d)", def.n_min),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.n_min = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_N_MIN"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-block"}, "N",
++        string_format("AMRF: verification cycles between two depth decisions (default: %d)", def.block),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.block = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_BLOCK"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-probe"}, "N",
++        string_format("AMRF: below the maximum depth, every N cycles draft one extra position to re-measure it, 0 = never (default: %d)", def.probe),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.probe = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_PROBE"));
++    add_opt(common_arg(
++        {"--spec-draft-adaptive-warmup"}, "N",
++        string_format("AMRF: cycles at maximum depth at the start of each generation (default: %d)", def.warmup),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.adaptive.warmup = value;
++        }
++    ).set_spec().set_examples(examples).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE_WARMUP"));
++}
+diff --git a/common/speculative-adaptive.h b/common/speculative-adaptive.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad942fae5d7284f8344bf86bf63782b998610c0d
+--- /dev/null
++++ b/common/speculative-adaptive.h
+@@ -0,0 +1,94 @@
++// Adaptive MTP Rejection Feedback (AMRF)
++//
++// Adapts the draft depth (number of speculative tokens proposed per verification cycle)
++// of the draft-based speculative implementations (draft-mtp, draft-simple) from the real
++// verification results of the target model.
++//
++// - It never changes which tokens are drafted, the draft/target distributions or the
++//   acceptance criterion: it only decides how many positions are worth drafting.
++// - All the statistics live on the host (a few floats per draft position and sequence):
++//   no tensor reads, no extra host<->device transfers, no VRAM.
++// - Disabled by default. When disabled, no code path of the drafters is changed.
++//
++// Statistics are CONDITIONAL per position:
++//   a_j = P(draft token j is accepted | draft tokens 1..j-1 were accepted)
++// For a draft of L tokens with k accepted, positions 1..k are observed as "accepted",
++// position k+1 (if k < L) as "rejected" and positions > k+1 are NOT observed.
++// The decision uses the UNCONDITIONAL probability that position d ends up accepted:
++//   P_d = a_1 * a_2 * ... * a_d
++// which is the expected number of extra tokens that position d contributes per cycle.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++#include <functional>
++
++struct common_params_speculative_adaptive {
++    bool    enabled   = false; // master switch (--spec-draft-adaptive)
++    int32_t window    = 32;    // EMA window in observations, alpha = 2 / (window + 1)
++    float   threshold = 0.30f; // keep position d while P_d >= threshold
++    float   hyst      = 0.05f; // hysteresis around the threshold (shrink below thr-hyst, grow above thr+hyst)
++    int32_t n_min     = 1;     // minimum adaptive depth
++    int32_t block     = 8;     // number of verification cycles between depth decisions
++    int32_t probe     = 16;    // every N cycles below the maximum depth, draft one extra position to refresh its statistics (0 = off)
++    int32_t warmup    = 16;    // cycles at maximum depth after each new generation before the first decision
++};
++
++// per-sequence adaptive depth controller (host only, not thread-safe: one instance per drafter, used from the
++// thread that drives common_speculative_draft/accept, like the rest of the speculative state)
++class common_speculative_adaptive {
++public:
++    common_speculative_adaptive(const common_params_speculative_adaptive & params, int32_t n_max, uint32_t n_seq);
++
++    // a new generation starts on seq_id: restore the maximum depth and run the warmup again (the EMAs are kept as prior)
++    void begin(int32_t seq_id);
++
++    // depth cap to use for the next draft of seq_id (includes the +1 of a probe cycle)
++    int32_t cap(int32_t seq_id);
++
++    // exact verification result of the last draft of seq_id: n_draft proposed tokens, n_accepted of them accepted
++    void feedback(int32_t seq_id, int32_t n_draft, int32_t n_accepted);
++
++    // one line per sequence that has been used
++    std::vector<std::string> stats() const;
++
++    int32_t n_max() const { return n_max_; }
++
++private:
++    struct seq_state {
++        int32_t depth          = 0;  // current adaptive depth
++        int32_t warmup_left    = 0;
++        int32_t since_decision = 0;
++        int32_t since_probe    = 0;
++        bool    probing        = false;
++
++        std::vector<float>   ema;    // conditional acceptance per position
++        std::vector<int64_t> n_obs;  // observations per position
++
++        // statistics
++        int64_t n_cycles   = 0;
++        int64_t n_drafted  = 0;
++        int64_t n_accepted = 0;
++        int64_t n_probes   = 0;
++        int64_t n_changes  = 0;
++        std::vector<int64_t> n_at_depth; // cycles drafted with each cap (index = cap)
++    };
++
++    void decide(int32_t seq_id, seq_state & s);
++
++    // unconditional acceptance probability of position d (1-based), < 0 if not enough observations
++    // upper == true: if the deep positions lack observations, return the (upper bound) product of the observed prefix
++    float p_uncond(const seq_state & s, int32_t d, bool upper) const;
++
++    common_params_speculative_adaptive params_;
++    int32_t n_max_;
++    float   alpha_;
++    std::vector<seq_state> seqs_;
++};
++
++// registers the --spec-draft-adaptive-* command line arguments (called from common/arg.cpp)
++struct common_arg;
++struct common_params;
++void common_speculative_adaptive_add_args(const std::function<void(common_arg)> & add_opt);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 034a53b8780411b0e01c228016ef257ea52d9e67..f91c9c6605e7427475726879b36b5442180bbadd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -318,6 +318,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+ # debug tool for chat template differential analysis (not registered as a test, run it manually)
+ llama_build(test-chat-analysis.cpp)
+ llama_build_and_test(test-log.cpp  LABEL behavior)
++llama_build_and_test(test-speculative-adaptive.cpp  LABEL behavior) # AMRF
+ llama_build_and_test(
+     test-peg-parser.cpp
+     peg-parser/simple-tokenize.cpp
+diff --git a/tests/test-speculative-adaptive.cpp b/tests/test-speculative-adaptive.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad4538c2d6525ce30a6a26a8559ed41a0a1bdbf
+--- /dev/null
++++ b/tests/test-speculative-adaptive.cpp
+@@ -0,0 +1,119 @@
++// AMRF: simulation test of the adaptive draft depth controller (common/speculative-adaptive.h)
++//
++// The target acceptance is simulated with a CONDITIONAL acceptance probability per draft position.
++// The controller must converge to the deepest position whose unconditional acceptance stays above the
++// threshold, recover depth when the context becomes predictable again and shrink when it does not.
++
++#include "speculative-adaptive.h"
++
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++struct sim {
++    common_speculative_adaptive & ctl;
++    std::mt19937 rng{1234};
++    std::uniform_real_distribution<float> uni{0.0f, 1.0f};
++
++    // run n cycles with conditional acceptance cond[j]; returns mean draft length
++    double run(const std::vector<float> & cond, int n, int seq = 0) {
++        long n_draft_sum = 0;
++        for (int c = 0; c < n; ++c) {
++            const int cap = ctl.cap(seq);
++            assert(cap >= 1 && cap <= ctl.n_max());
++
++            int k = 0;
++            while (k < cap && uni(rng) < cond[k]) {
++                k++;
++            }
++            ctl.feedback(seq, cap, k);
++            n_draft_sum += cap;
++        }
++        return (double) n_draft_sum / n;
++    }
++};
++
++static int depth_now(common_speculative_adaptive & ctl, int seq = 0) {
++    // the stats line starts with "seq N: depth = D/..."
++    for (const auto & l : ctl.stats()) {
++        int s, d, m;
++        if (sscanf(l.c_str(), "seq %d: depth = %d/%d", &s, &d, &m) == 3 && s == seq) {
++            return d;
++        }
++    }
++    return -1;
++}
++
++int main() {
++    common_params_speculative_adaptive p;
++    p.enabled = true;
++
++    // 0. clear case: P = 0.95, 0.86, 0.17, 0.03 -> depth 2
++    {
++        common_speculative_adaptive ctl(p, 4, 1);
++        sim s{ctl};
++        s.run({0.95f, 0.90f, 0.20f, 0.20f}, 2000);
++        const int d = depth_now(ctl);
++        printf("case 0: depth = %d (expected 2)\n", d);
++        if (d != 2) return 1;
++    }
++
++    // 1. the example from the design: global rates 94/68/31/8 % -> conditional 0.94/0.72/0.46/0.26
++    //    P = 0.94, 0.68, 0.31, 0.08: position 4 must be dropped; P_3 = 0.31 lies inside the hysteresis band
++    //    [0.25, 0.35], so depth 2 or 3 are both valid (the band is what prevents constant changes)
++    {
++        common_speculative_adaptive ctl(p, 4, 2);
++        sim s{ctl};
++        s.run({0.94f, 0.72f, 0.46f, 0.26f}, 2000);
++        const int d = depth_now(ctl);
++        printf("case 1: depth = %d (expected 2 or 3)\n", d);
++        for (const auto & l : ctl.stats()) printf("  %s\n", l.c_str());
++        if (d != 2 && d != 3) return 1;
++
++        // 2. the context becomes very predictable: the probes must bring the depth back to the maximum
++        s.run({0.97f, 0.97f, 0.97f, 0.97f}, 2000);
++        const int d2 = depth_now(ctl);
++        printf("case 2: depth = %d (expected 4)\n", d2);
++        if (d2 != 4) return 1;
++
++        // 3. the context becomes unpredictable: shrink down to the minimum depth
++        s.run({0.25f, 0.20f, 0.20f, 0.20f}, 2000);
++        const int d3 = depth_now(ctl);
++        printf("case 3: depth = %d (expected 1)\n", d3);
++        if (d3 != 1) return 1;
++
++        // 4. the other sequence was never used and keeps its own state
++        if (depth_now(ctl, 1) != -1) return 1;
++
++        // 5. begin() restores the maximum depth for the warmup of a new generation
++        ctl.begin(0);
++        if (ctl.cap(0) != 4) return 1;
++    }
++
++    // 6. n_min is respected
++    {
++        auto p2 = p;
++        p2.n_min = 2;
++        common_speculative_adaptive ctl(p2, 6, 1);
++        sim s{ctl};
++        s.run({0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f}, 2000);
++        const int d = depth_now(ctl);
++        printf("case 6: depth = %d (expected 2)\n", d);
++        if (d != 2) return 1;
++    }
++
++    // 7. drafts shorter than the cap (p_min stops) and invalid input are handled
++    {
++        common_speculative_adaptive ctl(p, 3, 1);
++        ctl.feedback(0, 0, 0);
++        ctl.feedback(5, 3, 1);
++        ctl.feedback(0, 10, 20);
++        ctl.feedback(-1, 1, 1);
++        printf("case 7: ok\n");
++    }
++
++    printf("all AMRF tests passed\n");
++    return 0;
++}

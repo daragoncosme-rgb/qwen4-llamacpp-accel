@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:35:00 +0100
+Subject: [PATCH 6/9] speculative : reduced draft vocabulary for draft-mtp
+ (--spec-draft-vocab)
+
+For large vocabularies the LM head is most of the cost of a draft step of the
+MTP head (e.g. 248k tokens for Qwen3.5/3.6). New option --spec-draft-vocab N:
+the MTP context computes the draft logits only for N tokens plus the control
+and end-of-generation tokens, and scatters them to the full vocabulary (-inf
+elsewhere) with the same d2t mapping used by the reduced-vocabulary
+DFlash/EAGLE-3 drafters. The tokens are the first N of
+--spec-draft-vocab-file (ids ranked by frequency) or the N lowest token ids.
+
+The target verifies with its full vocabulary, so the generated output is
+unchanged; a target token outside the subset only costs a rejected position.
+
+New API llama_set_draft_vocab(): copies the selected rows of the LM head once
+to a buffer of the same type next to it. Used by the qwen35 and qwen35moe MTP
+graphs through llm_graph_context::build_lm_head_draft().
+---
+ common/arg.cpp           |  21 ++++++++
+ common/common.h          |   3 ++
+ common/speculative.cpp   |  69 +++++++++++++++++++++++++
+ include/llama.h          |   6 +++
+ src/llama-context.cpp    | 108 +++++++++++++++++++++++++++++++++++++++
+ src/llama-context.h      |  10 ++++
+ src/llama-graph.cpp      |  25 +++++++++
+ src/llama-graph.h        |  13 +++++
+ src/models/qwen35.cpp    |   4 +-
+ src/models/qwen35moe.cpp |   4 +-
+ 10 files changed, 261 insertions(+), 2 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 6a9c6ddca1e53744fbd4b66c9f9b5382a3450d61..89846e7e83e5ceac2d7668dffc9f79b7324361c2 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4256,6 +4256,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.n_ubatch = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
++    add_opt(common_arg(
++        {"--spec-draft-vocab"}, "N",
++        "draft-mtp: compute the draft logits only for N tokens (reduced draft vocabulary) plus the control tokens; "
++        "the target still verifies with the full vocabulary, so the output does not change, a token outside the subset "
++        "is just never drafted. The tokens are the first N of --spec-draft-vocab-file, else the N lowest token ids "
++        "(default: 0 = full vocabulary)",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.speculative.draft.n_vocab = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
++    add_opt(common_arg(
++        {"--spec-draft-vocab-file"}, "FNAME",
++        "draft-mtp: text file with token ids ordered from most to least frequent (whitespace separated, '#' starts a comment), "
++        "used to pick the tokens of --spec-draft-vocab",
++        [](common_params & params, const std::string & value) {
++            params.speculative.draft.vocab_file = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_FILE"));
+     add_opt(common_arg(
+         {"--spec-synth-len"}, "L",
+         "target mean synthetic acceptance length, including the target token (benchmarking only)",
+diff --git a/common/common.h b/common/common.h
+index a3b443100cb0998ef576f4679fa105ce04426b1f..2f8cb066c04c26fdb059885d22286eb5f640f80f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -354,6 +354,9 @@ struct common_params_speculative_draft {
+     float p_split = 0.1f; // speculative decoding split probability
+     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+ 
++    int32_t     n_vocab = 0;  // MTP: reduced draft vocabulary of n_vocab tokens (0 = full vocabulary)
++    std::string vocab_file;   // MTP: token ids ranked by frequency for the reduced draft vocabulary (optional)
++
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index eda214b173ed21160890aa2972ad731b13944151..4cb66e843b3745ac7a745054b18489e1b677bf19 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1957,6 +1957,71 @@ public:
+     }
+ };
+ 
++// --spec-draft-vocab: draft only from a subset of the vocabulary. The LM head over the full vocabulary is most of
++// the cost of a draft step for large vocabularies; the target verifies with the full vocabulary, so the output is
++// unchanged and a token outside the subset only costs a rejected position.
++static void common_speculative_mtp_set_draft_vocab(llama_context * ctx, const common_params_speculative_draft & params) {
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++    const int32_t n_tokens = llama_vocab_n_tokens(vocab);
++    const int32_t n_want   = std::min(params.n_vocab, n_tokens);
++
++    std::vector<uint8_t> in(n_tokens, 0);
++    int32_t n_in = 0;
++    auto add = [&](int64_t t) {
++        if (t >= 0 && t < n_tokens && !in[t]) {
++            in[t] = 1;
++            n_in++;
++        }
++    };
++
++    // the control / end-of-generation tokens are always draftable
++    for (llama_token t = 0; t < n_tokens; ++t) {
++        if (llama_vocab_is_eog(vocab, t) ||
++            (llama_vocab_get_attr(vocab, t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
++            add(t);
++        }
++    }
++    const int32_t n_special = n_in;
++
++    std::string source = "lowest token ids";
++    if (!params.vocab_file.empty()) {
++        std::ifstream f(params.vocab_file);
++        if (!f) {
++            SPC_WRN("cannot read --spec-draft-vocab-file '%s', using the lowest token ids\n", params.vocab_file.c_str());
++        } else {
++            std::string line;
++            while (n_in < n_want + n_special && std::getline(f, line)) {
++                line = line.substr(0, line.find('#'));
++                std::istringstream ss(line);
++                int64_t t;
++                while (n_in < n_want + n_special && ss >> t) {
++                    add(t);
++                }
++            }
++            source = "'" + params.vocab_file + "'";
++        }
++    }
++    // complete with the lowest ids (BPE vocabularies are roughly ordered by merge rank, i.e. by frequency)
++    for (llama_token t = 0; t < n_tokens && n_in < n_want + n_special; ++t) {
++        add(t);
++    }
++
++    std::vector<llama_token> ids;
++    ids.reserve(n_in);
++    for (llama_token t = 0; t < n_tokens; ++t) {
++        if (in[t]) {
++            ids.push_back(t);
++        }
++    }
++
++    if (llama_set_draft_vocab(ctx, ids.data(), (int32_t) ids.size())) {
++        SPC_INF("reduced draft vocabulary: %zu of %d tokens (%d from %s + %d control/EOG)\n",
++                ids.size(), n_tokens, n_in - n_special, source.c_str(), n_special);
++    } else {
++        SPC_WRN("%s", "the reduced draft vocabulary is not supported here, drafting with the full vocabulary\n");
++    }
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2024,6 +2089,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+ 
+         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
++
++        if (this->params.n_vocab > 0) {
++            common_speculative_mtp_set_draft_vocab(ctx_dft, this->params);
++        }
+         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
+         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
+                 this->params.n_gpu_layers,
+diff --git a/include/llama.h b/include/llama.h
+index b4a6ee628e7ced63793a28911ad9ea01cb47c234..2fd6027ac8baf7ada4c628d8c10e88f1d5992eda 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1227,6 +1227,12 @@ extern "C" {
+     // Returns whether decode accepts batches with state rows.
+     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
+ 
++    // MTP draft context: compute the draft logits only for the given target token ids (reduced draft vocabulary,
++    // the same draft-to-target mapping as the d2t tensor of DFlash/EAGLE-3), the other logits are -inf.
++    // The rows of the LM head are copied once to a buffer next to it. n_ids == 0 restores the full vocabulary.
++    // Returns false if it cannot be used, the full vocabulary is then kept.
++    LLAMA_API bool llama_set_draft_vocab(struct llama_context * ctx, const llama_token * ids, int32_t n_ids);
++
+     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
+     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 802516be1d61127aabfe59ec90297d8332861477..3a4d5e65f00e345d2a0445c8ab84690e5e480459 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1707,6 +1707,107 @@ bool llama_context::supports_state_row() const {
+     return false;
+ }
+ 
++bool llama_context::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
++    synchronize();
++
++    draft_head_w   = nullptr;
++    draft_head_d2t = nullptr;
++    draft_head_src = nullptr;
++    buf_draft_vocab.reset();
++    ctx_draft_vocab.reset();
++    sched_need_reserve = true;
++
++    if (ids == nullptr || n_ids <= 0) {
++        return true;
++    }
++
++    const auto & hparams = model.hparams;
++    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || hparams.n_layer_nextn == 0) {
++        LLAMA_LOG_WARN("%s: only MTP draft contexts support a reduced draft vocabulary\n", __func__);
++        return false;
++    }
++    if (model.d2t != nullptr) {
++        LLAMA_LOG_WARN("%s: the model already has a reduced draft vocabulary (d2t), keeping it\n", __func__);
++        return false;
++    }
++
++    // the LM head of the MTP graphs: the shared head of the first nextn block, else the model output
++    const auto & layer = model.layers[hparams.n_layer()];
++    const ggml_tensor * head = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
++    if (head == nullptr || head->buffer == nullptr || ggml_n_dims(head) != 2) {
++        LLAMA_LOG_WARN("%s: the model has no usable LM head\n", __func__);
++        return false;
++    }
++
++    // the rows are copied with their stored layout: buffers with a custom layout cannot be sliced
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(head->buffer);
++    const std::string buft_name = ggml_backend_buft_name(buft);
++    if (ggml_backend_buffer_get_usage(head->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++        buft_name.find("Split") != std::string::npos || buft_name.find("REPACK") != std::string::npos) {
++        LLAMA_LOG_WARN("%s: the LM head is in a '%s' buffer, which cannot be sliced\n", __func__, buft_name.c_str());
++        return false;
++    }
++
++    const int64_t n_rows = head->ne[1];
++    std::vector<llama_token> sel(ids, ids + n_ids);
++    std::sort(sel.begin(), sel.end());
++    sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
++    if (sel.front() < 0 || sel.back() >= n_rows) {
++        LLAMA_LOG_WARN("%s: token ids out of range [0, %lld)\n", __func__, (long long) n_rows);
++        return false;
++    }
++    const int64_t n_sel = (int64_t) sel.size();
++    if (n_sel >= n_rows) {
++        return true; // nothing to reduce
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_draft_vocab.reset(ggml_init(params));
++
++    ggml_tensor * w   = ggml_new_tensor_2d(ctx_draft_vocab.get(), head->type, head->ne[0], n_sel);
++    ggml_tensor * d2t = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I64, n_sel);
++    ggml_set_name(w,   "draft_head_w");
++    ggml_set_name(d2t, "draft_head_d2t");
++
++    buf_draft_vocab.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft_vocab.get(), buft));
++    if (!buf_draft_vocab) {
++        LLAMA_LOG_WARN("%s: failed to allocate the reduced LM head\n", __func__);
++        ctx_draft_vocab.reset();
++        return false;
++    }
++    ggml_backend_buffer_set_usage(buf_draft_vocab.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    // gather the rows, one read per run of consecutive ids
++    const size_t row_size = head->nb[1];
++    std::vector<uint8_t> rows((size_t) n_sel * row_size);
++    for (int64_t i = 0; i < n_sel; ) {
++        int64_t j = i + 1;
++        while (j < n_sel && sel[j] == sel[j - 1] + 1) {
++            ++j;
++        }
++        ggml_backend_tensor_get(head, rows.data() + (size_t) i * row_size, (size_t) sel[i] * row_size, (size_t) (j - i) * row_size);
++        i = j;
++    }
++    ggml_backend_tensor_set(w, rows.data(), 0, rows.size());
++
++    std::vector<int64_t> map(sel.begin(), sel.end());
++    ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
++
++    draft_head_w   = w;
++    draft_head_d2t = d2t;
++    draft_head_src = head;
++
++    LLAMA_LOG_INFO("%s: reduced draft vocabulary: %lld of %lld tokens, LM head %s %.2f MiB -> %.2f MiB (%s)\n", __func__,
++            (long long) n_sel, (long long) n_rows, ggml_type_name(head->type),
++            ggml_nbytes(head)/1024.0/1024.0, ggml_nbytes(w)/1024.0/1024.0, buft_name.c_str());
++
++    return true;
++}
++
+ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+@@ -3143,6 +3244,9 @@ llm_graph_params llama_context::graph_params(
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
++        /*.draft_head_w   =*/ draft_head_w,
++        /*.draft_head_d2t =*/ draft_head_d2t,
++        /*.draft_head_src =*/ draft_head_src,
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+@@ -4810,6 +4914,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+     return ctx->set_ctx_state_src(ctx_src);
+ }
+ 
++bool llama_set_draft_vocab(llama_context * ctx, const llama_token * ids, int32_t n_ids) {
++    return ctx->set_draft_vocab(ids, n_ids);
++}
++
+ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe517703c054c03bbc6c23c41f868fe8763..0085b11609ce4265d6bb117354b681f0ccabbac8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -137,6 +137,9 @@ struct llama_context {
+     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
++
++    // MTP context: reduced draft vocabulary, see llama_set_draft_vocab()
++    bool set_draft_vocab(const llama_token * ids, int32_t n_ids);
+     void set_nextn_layer_offset(int32_t offset);
+     void set_causal_attn(bool value);
+ 
+@@ -486,6 +489,13 @@ private:
+     ggml_context_ptr        ctx_h_nextn_dev;
+     ggml_backend_buffer_ptr buf_h_nextn_dev;
+     ggml_tensor *           h_nextn_dev = nullptr;
++
++    // reduced draft vocabulary (MTP): rows of the LM head of the selected tokens and their target ids (d2t)
++    ggml_context_ptr        ctx_draft_vocab;
++    ggml_backend_buffer_ptr buf_draft_vocab;
++    ggml_tensor *           draft_head_w   = nullptr; // [n_embd, n_ids], same type as the LM head
++    ggml_tensor *           draft_head_d2t = nullptr; // [n_ids] I64, target token id of each row
++    const ggml_tensor *     draft_head_src = nullptr; // the LM head the rows come from
+     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
+     ggml_backend_t          h_nextn_backend = nullptr;
+     ggml_backend_event_ptr  ev_h_nextn_written;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8b8c27c0f8a2efd019769f2f118a60f3d391d414..7c12f2120f90b0d75130c6d74e549bdb3b475d06 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1802,6 +1802,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     layer_inp_src    (params.layer_inp_src),
+     h_nextn_dev      (params.h_nextn_dev),
+     h_nextn_src      (params.h_nextn_src),
++    draft_head_w     (params.draft_head_w),
++    draft_head_d2t   (params.draft_head_d2t),
++    draft_head_src   (params.draft_head_src),
+     w_scales         (params.w_scales),
+     samplers         (params.samplers),
+     cb_func          (params.cb),
+@@ -1811,6 +1814,28 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+         res->set_params(params);
+     }
+ 
++ggml_tensor * llm_graph_context::build_lm_head_draft(
++          ggml_tensor * w,
++          ggml_tensor * cur) const {
++    if (draft_head_w == nullptr || w != draft_head_src) {
++        return build_lora_mm(w, cur);
++    }
++
++    // same scatter as the d2t mapping of the reduced-vocabulary DFlash/EAGLE-3 drafters
++    ggml_tensor * sub = ggml_mul_mat(ctx0, draft_head_w, cur); // [n_ids, n_outputs]
++
++    const int64_t n_ids     = sub->ne[0];
++    const int64_t n_outputs = sub->ne[1];
++    const int64_t n_rows    = w->ne[1];
++
++    ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_rows, n_outputs), -INFINITY);
++    logits = ggml_set_rows(ctx0, logits,
++            ggml_reshape_3d(ctx0, sub,            1,     n_ids, n_outputs),
++            ggml_reshape_3d(ctx0, draft_head_d2t, n_ids, 1,     1));
++
++    return ggml_reshape_2d(ctx0, logits, n_rows, n_outputs);
++}
++
+ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
+     if (cb_func) {
+         cb_func(ubatch, cur, name, il);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 1b257592a0bcbd76efb8e7a79b74478483aa323d..8febab5639d555b8cc001a2c5e53ea25d83fd405 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -897,6 +897,9 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
++    ggml_tensor * draft_head_w   = nullptr; // reduced draft vocabulary: LM head rows (see llama_set_draft_vocab)
++    ggml_tensor * draft_head_d2t = nullptr; // ... and the target token id of each row
++    const ggml_tensor * draft_head_src = nullptr; // ... and the LM head they come from
+     const llama_weight_scales * w_scales = nullptr;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+@@ -995,6 +998,7 @@ struct llm_graph_params {
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+             h_nextn_src   == other.h_nextn_src   &&
++            draft_head_w  == other.draft_head_w  &&
+             model == other.model &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+@@ -1176,6 +1180,9 @@ struct llm_graph_context {
+     ggml_tensor * layer_inp_src;
+     ggml_tensor * h_nextn_dev;
+     ggml_tensor * h_nextn_src;
++    ggml_tensor * draft_head_w;
++    ggml_tensor * draft_head_d2t;
++    const ggml_tensor * draft_head_src;
+     const llama_weight_scales * w_scales;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+@@ -1224,6 +1231,12 @@ struct llm_graph_context {
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
+ 
++    // LM head of a draft graph: with a reduced draft vocabulary (llama_set_draft_vocab) only its rows are
++    // multiplied and scattered to the full vocabulary (the rest is -inf), else the same as build_lora_mm
++    ggml_tensor * build_lm_head_draft(
++              ggml_tensor * w,
++              ggml_tensor * cur) const;
++
+     // do mat_mul_id, while optionally apply lora and the weight scale
+     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+     ggml_tensor * build_lora_mm_id(
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fca1adabc3258354cffdfe3a935c9652d44..ac9846744a9c9ba7f330216ad50222445a3d5a6a 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -674,8 +674,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+     if (model.d2t) {
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
++        cur = build_lora_mm(head_w, cur);
++    } else {
++        cur = build_lm_head_draft(head_w, cur); // runtime reduced draft vocabulary if set (llama_set_draft_vocab)
+     }
+-    cur = build_lora_mm(head_w, cur);
+     cb(cur, "result_output", -1);
+ 
+     if (model.d2t) {
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 86fbc7ee2e6193047653d80ffb1a33485adef9db..38141f75d3a8c15aa68a6460dd3354fc62329468 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -702,8 +702,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+     if (model.d2t) {
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
++        cur = build_lora_mm(head_w, cur);
++    } else {
++        cur = build_lm_head_draft(head_w, cur); // runtime reduced draft vocabulary if set (llama_set_draft_vocab)
+     }
+-    cur = build_lora_mm(head_w, cur);
+     cb(cur, "result_output", -1);
+ 
+     if (model.d2t) {

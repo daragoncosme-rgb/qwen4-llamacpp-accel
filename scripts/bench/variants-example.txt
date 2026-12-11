@@ -1,0 +1,8 @@
+# name | changes to the base line of run-variants.ps1
+# --- one RTX 3060 12 GB, CUDA (the fastest setup we found) ---
+cuda_ncmoe8_nospec | -dev CUDA0 -ncmoe 8
+cuda_ncmoe6_nospec | -dev CUDA0 -ncmoe 6
+cuda_ncmoe8_mtp2   | -dev CUDA0 -ncmoe 8 --spec-type draft-mtp --spec-draft-n-max 2 --device-draft CUDA0
+# --- two GPUs with Vulkan: the fast card first, most of the model on it ---
+vk_90_10_mtp2      | -ncmoe 0 -dev Vulkan1,Vulkan0 -ts 90,10 --spec-type draft-mtp --spec-draft-n-max 2 --device-draft Vulkan1
+vk_80_20_mtp2      | -ncmoe 0 -dev Vulkan1,Vulkan0 -ts 80,20 --spec-type draft-mtp --spec-draft-n-max 2 --device-draft Vulkan1

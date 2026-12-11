@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:10:00 +0100
+Subject: [PATCH 5/9] speculative : add MTP profiling counters
+ (--spec-draft-profile)
+
+Optional instrumentation of the draft-mtp drafter, printed at the end of
+each request: time of the catch-up decode of prompt and verification
+batches (the target is synchronized first so each phase is measured alone),
+draft steps, accept row fetches, the number of llama_process calls per
+verification cycle, the catch-up rows that belong to rejected or already
+computed draft positions, and the h_nextn rows that crossed host<->device.
+
+Disabled by default; it adds synchronizations and is meant for analysis,
+not for final benchmarks.
+---
+ common/arg.cpp               |   8 +++
+ common/common.h              |   2 +
+ common/speculative-profile.h |  76 +++++++++++++++++++++
+ common/speculative.cpp       | 129 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 215 insertions(+)
+ create mode 100644 common/speculative-profile.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1b1fbc0e1ddf620d6ca4f4f26c20dfad8c288aef..6a9c6ddca1e53744fbd4b66c9f9b5382a3450d61 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4313,6 +4313,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.backend_sampling = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
++    add_opt(common_arg(
++        {"--spec-draft-profile"},
++        "profile the MTP drafter: time of the prompt catch-up, verification catch-up, draft steps and h_nextn row "
++        "transfers, printed at the end of each request (adds synchronizations, not for final benchmarks)",
++        [](common_params & params) {
++            params.speculative.draft.profile = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_PROFILE"));
+     add_opt(common_arg(
+         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
+         string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
+diff --git a/common/common.h b/common/common.h
+index cac7487ced1640cea0e028621b8ce9ed79e9ab06..a3b443100cb0998ef576f4679fa105ce04426b1f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    bool profile = false; // MTP profiling counters, adds synchronizations (--spec-draft-profile)
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+diff --git a/common/speculative-profile.h b/common/speculative-profile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba3c5d35fca2efaf154dbfc0429ed3dc6c219b53
+--- /dev/null
++++ b/common/speculative-profile.h
+@@ -0,0 +1,76 @@
++// MTP profiling counters (--spec-draft-profile)
++//
++// Measures where the time of the MTP drafter goes, separating the prompt (prefill) batches from the
++// verification batches of the speculative loop, and counts the host<->device traffic of the h_nextn rows.
++//
++// NOTE: while profiling is enabled the drafter synchronizes the target and the draft contexts around its
++// own work so that each phase is measured alone. This adds synchronizations: use it to analyze, not for
++// the final performance numbers. With the option disabled none of this code runs.
++
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++struct common_speculative_mtp_profile {
++    // prompt (prefill) batches: process() calls with no draft waiting for verification
++    int64_t p_calls       = 0;
++    int64_t p_tokens      = 0;
++    int64_t p_wait_tgt_us = 0; // target GPU work still running when process() was called
++    int64_t p_catchup_us  = 0; // MTP catch-up decode over the batch (KV of the MTP layer)
++    int64_t p_rows_us     = 0; // h_nextn rows bookkeeping (device rows or host copies)
++
++    // verification batches: process() calls right after a verified draft
++    int64_t v_calls          = 0;
++    int64_t v_rows           = 0; // rows decoded by the MTP catch-up
++    int64_t v_rows_rejected  = 0; // ... of rows that belong to rejected draft tokens (discarded afterwards)
++    int64_t v_rows_redundant = 0; // ... of rows already computed by the first draft step of the previous draft
++    int64_t v_wait_tgt_us    = 0;
++    int64_t v_catchup_us     = 0;
++    int64_t v_rows_us        = 0;
++
++    // drafting
++    int64_t d_calls   = 0; // draft() calls
++    int64_t d_steps   = 0; // llama_process() calls on the MTP context while drafting
++    int64_t d_tokens  = 0; // drafted tokens
++    int64_t d_step_us = 0; // decode + sampling of the steps
++
++    // accept
++    int64_t a_calls      = 0;
++    int64_t a_row_fetch  = 0; // device -> host fetches of the accepted row
++    int64_t a_us         = 0;
++
++    // h_nextn rows that crossed host <-> device, and host-side row copies (fallback path)
++    int64_t rows_d2h  = 0;
++    int64_t rows_h2d  = 0;
++    int64_t rows_host = 0;
++
++    std::string str(int32_t n_embd) const {
++        auto ms   = [](int64_t us) { return (double) us / 1000.0; };
++        auto per  = [](int64_t us, int64_t n) { return n > 0 ? (double) us / 1000.0 / (double) n : 0.0; };
++        auto pct  = [](int64_t a, int64_t b) { return b > 0 ? 100.0 * (double) a / (double) b : 0.0; };
++        const double kb_row = (double) n_embd * sizeof(float) / 1024.0;
++
++        char buf[1536];
++        snprintf(buf, sizeof(buf),
++            "prompt: batches = %lld, tokens = %lld, wait target = %.1f ms, MTP catch-up = %.1f ms (%.1f tok/s), rows = %.1f ms | "
++            "verify: batches = %lld, catch-up rows = %lld (rejected %lld = %.1f%%, redundant %lld = %.1f%%), "
++            "wait target = %.1f ms, MTP catch-up = %.1f ms (%.3f ms/batch), rows = %.1f ms | "
++            "draft: calls = %lld, MTP steps = %lld (%.2f/draft), tokens = %lld, steps = %.1f ms (%.3f ms/step) | "
++            "accept: calls = %lld, row fetches = %lld, %.1f ms | "
++            "h rows: D2H = %lld (%.0f KiB), H2D = %lld (%.0f KiB), host copies = %lld (%.0f KiB) | "
++            "MTP llama_process per verify cycle = %.2f",
++            (long long) p_calls, (long long) p_tokens, ms(p_wait_tgt_us), ms(p_catchup_us),
++            p_catchup_us > 0 ? (double) p_tokens * 1e6 / (double) p_catchup_us : 0.0, ms(p_rows_us),
++            (long long) v_calls, (long long) v_rows,
++            (long long) v_rows_rejected, pct(v_rows_rejected, v_rows), (long long) v_rows_redundant, pct(v_rows_redundant, v_rows),
++            ms(v_wait_tgt_us), ms(v_catchup_us), per(v_catchup_us, v_calls), ms(v_rows_us),
++            (long long) d_calls, (long long) d_steps, d_calls > 0 ? (double) d_steps / (double) d_calls : 0.0,
++            (long long) d_tokens, ms(d_step_us), per(d_step_us, d_steps),
++            (long long) a_calls, (long long) a_row_fetch, ms(a_us),
++            (long long) rows_d2h, rows_d2h * kb_row, (long long) rows_h2d, rows_h2d * kb_row, (long long) rows_host, rows_host * kb_row,
++            v_calls > 0 ? (double) (v_calls + d_steps) / (double) v_calls : 0.0);
++        return buf;
++    }
++};
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 8245c60c995638f4686b7ceebeba1a8d9dcd9cb0..eda214b173ed21160890aa2972ad731b13944151 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,4 +1,5 @@
+ #include "speculative.h"
++#include "speculative-profile.h"
+ 
+ #include "common.h"
+ #include "ggml.h"
+@@ -212,6 +213,9 @@ struct common_speculative_impl {
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+ 
++    // (optional) profiling summary, see --spec-draft-profile
++    virtual std::string profile_str() const { return ""; }
++
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+@@ -1998,6 +2002,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // --spec-draft-profile: counters, and per seq whether a draft is waiting for its verification batch
++    std::unique_ptr<common_speculative_mtp_profile> prof;
++    std::vector<uint8_t> prof_pending_verify;
++
++    std::string profile_str() const override {
++        return prof ? prof->str(n_embd) : "";
++    }
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2085,6 +2097,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        if (this->params.profile) {
++            prof = std::make_unique<common_speculative_mtp_profile>();
++            prof_pending_verify.assign(n_seq, 0);
++            SPC_INF("MTP profiling enabled (adds synchronizations): mode = %s, target h rows on the device = %s, n_embd = %d\n",
++                    is_mem_shared ? "shared memory" : chain_heads ? "chained heads" : "single head", dev_rows ? "yes" : "no (host copies)", n_embd);
++        }
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -2109,6 +2128,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
++        if (prof) {
++            prof_pending_verify[seq_id] = 0;
++        }
++
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+@@ -2137,6 +2160,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const int32_t n_tokens = batch_in.size();
+ 
++        // profiling: wait for the target first, so that the MTP work below is measured alone
++        int64_t t_prof = 0;
++        int64_t t_prof_wait = 0;
++        bool    prof_verify = false;
++        if (prof) {
++            t_prof = ggml_time_us();
++            llama_synchronize(this->params.ctx_tgt);
++            t_prof_wait = ggml_time_us() - t_prof;
++            t_prof = ggml_time_us();
++        }
++
+         // remember the first and last batch index for each sequence
+         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
+         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
+@@ -2232,6 +2266,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        int64_t t_prof_catchup = 0;
++        if (prof) {
++            llama_synchronize(ctx_dft);
++            t_prof_catchup = ggml_time_us() - t_prof;
++            t_prof = ggml_time_us();
++
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0 && prof_pending_verify[seq_id]) {
++                    prof_verify = true;
++                }
++                if (i_batch_beg[seq_id] >= 0 && dev_rows && !is_mem_shared) {
++                    prof->rows_h2d++; // pending row uploaded for the first token of the seq
++                }
++            }
++        }
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             if (i_batch_end[seq_id] < 0) {
+                 continue;
+@@ -2270,12 +2320,52 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+         }
+ 
++        if (prof) {
++            prof_process_done(prof_verify, n_tokens, t_prof_wait, t_prof_catchup, ggml_time_us() - t_prof);
++        }
++
+         return true;
+     }
+ 
++    // profiling: account one process() call
++    void prof_process_done(bool verify, int32_t n_tokens, int64_t t_wait, int64_t t_catchup, int64_t t_rows) {
++        auto & p = *prof;
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_end[seq_id] < 0) {
++                continue;
++            }
++            if (dev_rows) {
++                p.rows_d2h++; // pending row
++            } else if (verify_h_rows[seq_id] > 0) {
++                // the target extracted the rows to host memory, they are copied and uploaded again by the catch-up
++                p.rows_d2h  += verify_h_rows[seq_id];
++                p.rows_host += verify_h_rows[seq_id];
++                p.rows_h2d  += is_mem_shared ? 0 : i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            }
++        }
++
++        if (verify) {
++            p.v_calls++;
++            p.v_rows        += is_mem_shared ? 0 : n_tokens;
++            p.v_wait_tgt_us += t_wait;
++            p.v_catchup_us  += t_catchup;
++            p.v_rows_us     += t_rows;
++        } else {
++            p.p_calls++;
++            p.p_tokens      += n_tokens;
++            p.p_wait_tgt_us += t_wait;
++            p.p_catchup_us  += t_catchup;
++            p.p_rows_us     += t_rows;
++        }
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
++        const int64_t t_prof_step0 = prof ? ggml_time_us() : 0;
++        int64_t t_prof_step = t_prof_step0;
++
+         batch.clear();
+ 
+         // keep track of which sequences are still drafting
+@@ -2420,6 +2510,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+             }
+ 
++            if (prof) {
++                const int64_t t_now = ggml_time_us();
++                prof->d_steps++;
++                prof->d_step_us += t_now - t_prof_step;
++                t_prof_step = t_now;
++            }
++
+             if (batch.size() == 0) {
+                 break;
+             }
+@@ -2431,6 +2528,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
+         }
+ 
++        if (prof) {
++            prof->d_calls++;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (dparams[seq_id].drafting && dparams[seq_id].result->size() >= (size_t) std::max(1, params.n_min)) {
++                    prof->d_tokens += dparams[seq_id].result->size();
++                    prof_pending_verify[seq_id] = 1;
++                }
++            }
++        }
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+@@ -2454,10 +2561,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
++
++        if (prof) {
++            // rows of the verification batch: id_last + the draft; rows past the accepted ones were wasted,
++            // and row 0 had already been computed by the first step of the draft
++            prof->a_calls++;
++            if (prof_pending_verify[seq_id]) {
++                prof->v_rows_rejected  += std::max(0, n_rows - 1 - i_h);
++                prof->v_rows_redundant += 1;
++                prof_pending_verify[seq_id] = 0;
++            }
++        }
++
+         if (dev_rows) {
+             // process() already fetched the last row
+             if (i_h != n_rows - 1) {
++                const int64_t t0 = prof ? ggml_time_us() : 0;
+                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
++                if (prof) {
++                    prof->a_row_fetch++;
++                    prof->rows_d2h++;
++                    prof->a_us += ggml_time_us() - t0;
++                }
+             }
+             return;
+         }
+@@ -3812,6 +3937,10 @@ void common_speculative_print_stats(const common_speculative * spec) {
+     }
+ 
+     for (const auto & impl : spec->impls) {
++        if (const std::string prof = impl->profile_str(); !prof.empty()) {
++            SPC_INF("profile %s (cumulative): %s\n", common_speculative_type_to_str(impl->type).c_str(), prof.c_str());
++        }
++
+         std::string str_perf;
+         if (impl->gen_perf) {
+             std::ostringstream oss;

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:33:00 +0100
+Subject: [PATCH 4/9] server : report the exact draft verification result
+ (AMRF)
+
+Call common_speculative_feedback once per verified draft, with the number
+of proposed and accepted draft tokens. The re-evaluation of a draft restored
+from a checkpoint (spec_is_replay) is skipped: its accept count includes the
+token sampled at the rejection and would bias the statistics.
+---
+ tools/server/server-context.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 906cc3e0506bcc67d57eae10a887cf03b5f16af9..f3e0d905249391af6d63cc891da582b9d6508a5e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4968,6 +4968,9 @@ private:
+                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                         }
+ 
++                        // AMRF: the verification result is final here, the replay below re-evaluates the accepted tokens
++                        common_speculative_feedback(spec.get(), slot.id, n_draft, accepted.size() - 1);
++
+                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                         slot.spec_is_replay = true;
+                         slot.spec_draft = std::move(accepted);
+@@ -4995,6 +4998,10 @@ private:
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
++                if (!slot.spec_is_replay) {
++                    common_speculative_feedback(spec.get(), slot.id, n_draft, accepted.size() - 1); // AMRF
++                }
++
+                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+ 
+                 slot.spec_draft = std::move(accepted);

@@ -1,0 +1,117 @@
+# How we got from 7.8 to 50+ tokens/s — and why each step works
+
+Everything below was measured on a real desktop, one change at a time, with
+[`scripts/bench/run-variants.ps1`](../scripts/bench/run-variants.ps1):
+generation speed of a 300-token chat answer, plus prompt processing and generation with a ~9,000-token prompt
+(C# source code). Context 38,928 tokens, KV cache q8_0, sampling temp 0.2.
+
+Hardware: Intel i5-12400F, 32 GB DDR4-3200, Windows 10/11, NVIDIA RTX 3060 12 GB (PCIe 4.0 x16), and as second
+card first an AMD RX 580 8 GB, later an NVIDIA GTX 1650 4 GB (PCIe 3.0 x4).
+
+Model: **Qwen4-35B-A3B**, IQ2_S quant (`qwen4exp` architecture: 41 blocks + 1 MTP/nextn layer, 256 experts, 8 active,
+~12.5 GB of weights in the main GGUF file plus a large Q8_0 lookup table that stays in system RAM).
+
+---
+
+## 1. Put every expert you can on the GPU (`-ncmoe`)
+
+`-ncmoe N` (`--n-cpu-moe`) keeps the expert weights of the first N layers in system RAM. A MoE model with only
+3B active parameters is limited by **memory bandwidth**, and DDR4 (~40 GB/s) is roughly ten times slower than
+GDDR6. Our starting point kept 35 of 41 expert layers on the CPU:
+
+| Setup (Vulkan, RTX 3060 + RX 580) | tok/s |
+|---|---|
+| `-ncmoe 35` (start) | 7.8 |
+| `-ncmoe 0` | 11.1 |
+
+`-ngl 99` alone does **not** move the experts: `-ncmoe` decides where the experts live.
+
+## 2. The fastest card first, and give it most of the model (`-dev`, `-ts`)
+
+With layer split (`-sm layer`) the GPUs work **one after another** for every token, never at the same time.
+Each layer runs at the speed of the card that holds it, so the slow card should hold as little as possible.
+`-dev` sets the order (the first device also gets the output layer), `-ts` the share:
+
+| Vulkan: 3060 first (`-dev Vulkan1,Vulkan0`), RX 580 second | tok/s |
+|---|---|
+| `-ts 60,40` | 9.7 |
+| `-ts 70,30` | 12.7 |
+| `-ts 80,20` | 13.5 |
+| `-ts 85,15` | 14.3 |
+| `-ts 90,10` | 16.7 |
+| `-ts 95,5` | does not fit in 12 GB |
+
+Two GPUs give you more memory, **not** more speed per token. This also answers "two RTX 3060 or one bigger
+card?": for a single user, one card with more bandwidth that holds the whole model wins.
+
+## 3. Shorter MTP drafts (`--spec-draft-n-max`)
+
+Qwen4 ships its own MTP (multi-token prediction) head, used with `--spec-type draft-mtp`. Each draft token that
+is rejected wastes a verification row. With chat text the acceptance per position is ~40-45 %, so short drafts win:
+
+| `-ts 90,10`, Vulkan | n-max 4 | n-max 3 | n-max 2 |
+|---|---|---|---|
+| tok/s | 16.7 | 18.1 | **18.8** |
+
+AMRF (`--spec-draft-adaptive`, patch 2) adjusts the depth automatically between `--spec-draft-adaptive-n-min`
+and `--spec-draft-n-max`; a low `n-max` is still the best ceiling for chat.
+
+**Beware of benchmarks with repetitive prompts**: a prompt like "count from 1 to 500" gives 90 %+ draft
+acceptance and wildly optimistic numbers (we saw 26 tok/s in a benchmark vs 6 tok/s in real chat). All numbers
+here use a real chat request.
+
+## 4. CUDA instead of Vulkan on NVIDIA
+
+Same patches, same model, same RTX 3060 — only the backend changes:
+
+| RTX 3060, context 38,928 | tok/s | prompt tok/s |
+|---|---|---|
+| Vulkan, best two-GPU setup (with RX 580) | 18.8 | 327 |
+| **CUDA, RTX 3060 alone**, `-ncmoe 6`, no MTP | **51.8** | 1081 |
+
+CUDA's MoE and quantized matmul kernels are far faster on NVIDIA than Vulkan's, and with CUDA the 3060 alone
+(12 GB, a few expert layers in RAM) beats both cards together on Vulkan by almost 3×.
+
+## 5. The MTP head on a second, small GPU (`--device-draft`)
+
+The MTP draft context needs its own KV cache and compute buffers. Moving it to a small second card
+(`--device-draft CUDA1`, a 4 GB GTX 1650) frees VRAM on the main card and lets the draft run there:
+
+| RTX 3060 (CUDA), context 38,928, `-ub 512` | tok/s | prompt tok/s | tok/s with a 9k prompt |
+|---|---|---|---|
+| `-ncmoe 8`, no MTP | 49.5 | 446 | 46.1 |
+| `-ncmoe 6`, no MTP | 51.8 | 1081 | 51.3 |
+| `-ncmoe 8`, MTP on the 3060 (`--device-draft CUDA0`) | 48.3 | 972 | 56.3 |
+| `-ncmoe 8`, MTP on the GTX 1650 (`--device-draft CUDA1`) | 53.5 | 954 | 60.8 |
+| `-ncmoe 7`, MTP on the GTX 1650, AMRF on | 56.1 | 1003 | 61.5 |
+| **`-ncmoe 7`, MTP on the GTX 1650, n-max 2, AMRF off** | **59.4** | **984** | **62.2** |
+| `-ncmoe 7`, MTP on the GTX 1650, n-max 3 | 51.1 | 990 | 54.3 |
+| `-ncmoe 6`, MTP on the GTX 1650 | MTP context does not fit (needs ~135 MB more) | | |
+
+With a draft of only 2 tokens there is little for AMRF to adapt, and its bookkeeping costs more than it saves:
+turn it off for `n-max 2`; keep it for longer drafts (code, structured output), where acceptance varies a lot.
+
+## 6. Smaller micro-batch to fit more in VRAM (`-ub`)
+
+`-ub 2048` reserves ~650 MB of compute buffers on the main GPU. With `-ub 512 -b 2048` the prompt speed is still
+~1000 tok/s on CUDA and that memory goes to experts instead.
+
+## Pitfalls we hit (and how to fix them)
+
+* **Windows: second NVIDIA card shows error code 31 (`CM_PROB_FAILED_ADD`) after installing the CUDA Toolkit.**
+  The toolkit installed a newer display driver for the card that was present; the other card kept the old
+  driver package. Windows cannot run two versions of the NVIDIA kernel driver. Fix (admin PowerShell): list the
+  packages with `pnputil /enum-drivers /class Display`, remove the old NVIDIA ones with
+  `pnputil /delete-driver oemNN.inf /uninstall /force`, then `pnputil /scan-devices`. Both cards then use the
+  same driver (no reboot needed in our case).
+* **A CUDA + Vulkan build sees every NVIDIA card twice** (once per backend). Hide Vulkan with
+  `GGML_VK_VISIBLE_DEVICES=none` (any non-numeric value works; an empty value is dropped by Windows), or list
+  only the AMD/Intel indices you want, e.g. `GGML_VK_VISIBLE_DEVICES=1`.
+* **Quantized KV cache requires flash attention**: `-ctk q8_0 -ctv q8_0` fails with `-fa off`.
+* **`failed to create MTP context` / `cudaMalloc failed: out of memory`**: the MTP context is created after the
+  main one. Free ~150 MB: one more `-ncmoe` layer, a smaller `-ub`, or `--device-draft` on another card.
+* **PCIe risers / x1 slots**: a flaky riser gave us a WHEA uncorrectable error (BSOD 0x124) while loading the
+  model. If a card is on a riser, try forcing that port to PCIe Gen1/Gen2 in the BIOS.
+* **Two CUDA GPUs with the layers split between them crash at warm-up** (`ggml-cuda.cu:117: CUDA error`) in our
+  b13190 build; put only the MTP draft on the second card (`--device-draft CUDA1`) instead.
+* **UPS**: two GPUs loading a model draw a large spike; our UPS could not handle it and cut the power.

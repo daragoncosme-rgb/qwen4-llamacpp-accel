@@ -17,6 +17,14 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $Out) { $Out = Join-Path $repoRoot "bin-$Backend" }
 $build = Join-Path $LlamaDir "build-$Backend"
+# Visual Studio does not recompile CUDA objects when only the architecture list changes:
+# a build directory made for other architectures is wiped (otherwise e.g. a GTX 16xx fails with
+# "no kernel image is available for execution on the device").
+$stamp = Join-Path $build 'qwen4-accel-cuda-arch.txt'
+if ($Backend -like 'cuda*' -and (Test-Path $build) -and ((Get-Content $stamp -ErrorAction SilentlyContinue) -ne $CudaArch)) {
+    Write-Host "CUDA architectures changed: wiping $build" -ForegroundColor Yellow
+    Remove-Item -Recurse -Force $build
+}
 
 $cfg = @('-S', $LlamaDir, '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64',
          '-DGGML_RPC=ON', '-DLLAMA_BUILD_TESTS=ON', '-DLLAMA_BUILD_EXAMPLES=OFF')
@@ -39,6 +47,7 @@ if ($Backend -like '*vulkan') {
 
 Write-Host "cmake $($cfg -join ' ')" -ForegroundColor DarkGray
 & cmake @cfg; if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
+if ($Backend -like 'cuda*') { Set-Content $stamp $CudaArch }
 $targets = 'llama-server', 'llama-bench', 'llama-cli', 'test-speculative-adaptive'
 & cmake --build $build --config Release -j $Jobs --target @targets; if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 

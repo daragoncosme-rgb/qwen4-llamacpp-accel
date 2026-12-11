@@ -17,7 +17,12 @@ case "$BACKEND" in
   *) echo "backend: cuda | vulkan | cuda-vulkan"; exit 1 ;;
 esac
 BUILD="$LLAMA/build-$BACKEND"
+# a build directory made for other CUDA architectures is wiped (objects are not always rebuilt)
+if [[ "$BACKEND" == cuda* && -d "$BUILD" && "$(cat "$BUILD/qwen4-accel-cuda-arch.txt" 2>/dev/null)" != "${CUDA_ARCH:-75;86;89}" ]]; then
+  echo "CUDA architectures changed: wiping $BUILD"; rm -rf "$BUILD"
+fi
 cmake -S "$LLAMA" -B "$BUILD" "${OPTS[@]}"
+[[ "$BACKEND" == cuda* ]] && echo "${CUDA_ARCH:-75;86;89}" > "$BUILD/qwen4-accel-cuda-arch.txt"
 nice -n 10 cmake --build "$BUILD" -j "$JOBS" --target llama-server llama-bench llama-cli test-speculative-adaptive
 "$BUILD/bin/test-speculative-adaptive"
 "$BUILD/bin/llama-server" --version

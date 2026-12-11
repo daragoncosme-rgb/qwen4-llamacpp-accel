@@ -125,8 +125,12 @@ second card only the MTP draft.
   main one. Free ~150 MB: one more `-ncmoe` layer, a smaller `-ub`, or `--device-draft` on another card.
 * **PCIe risers / x1 slots**: a flaky riser gave us a WHEA uncorrectable error (BSOD 0x124) while loading the
   model. If a card is on a riser, try forcing that port to PCIe Gen1/Gen2 in the BIOS.
-* **Two CUDA GPUs with the layers split between them crash at warm-up** (`ggml-cuda.cu:117: CUDA error`) in our
-  b13190 build; put only the MTP draft on the second card (`--device-draft CUDA1`) instead.
+* **`ggml-cuda.cu:117: CUDA error` at warm-up on a GTX 1650 (sm_75)**: the real message, visible with `llama-bench`
+  (whose logging is synchronous), was `no kernel image is available for execution on the device`. We had first built
+  for sm_86 only and then added sm_75 to the same build directory: Visual Studio did not recompile the existing CUDA
+  objects. Wipe the build directory when changing `CMAKE_CUDA_ARCHITECTURES`.
+* **llama-server hides the real CUDA error** (its log is asynchronous and the process aborts first). Reproduce with
+  `llama-bench` to see the message.
 * **Mining risers powered by a separate PSU need a common ground.** With the riser on its own PSU and only the USB
   cable as ground, the card never appeared on the PCIe bus (and a GPU was burned earlier for the same reason).
   Power the riser from the main PSU, or tie the grounds of both PSUs with a thick wire before powering on.

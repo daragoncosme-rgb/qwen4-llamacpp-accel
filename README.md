@@ -100,7 +100,8 @@ Details in [docs/PATCHES.md](docs/PATCHES.md). Without these options the patched
 
 * **Splitting the model layers between two CUDA GPUs (RTX 3060 + GTX 1650) aborts at warm-up** with
   `ggml-cuda.cu:117: CUDA error` on b13190 + patches. Single GPU works, and so does putting only the MTP draft on
-  the second GPU (the recommended setup above). Splitting across GPUs worked with Vulkan (tested on b13085 + the same patches). Under investigation.
+  the second GPU (the recommended setup above). Splitting layers between CUDA and Vulkan devices in one process (RTX 3060 by CUDA + RX 580 by Vulkan) works, so the
+  problem is specific to multi-GPU CUDA. In any case splitting is slow (see below); under investigation.
 * Patch 0021 (`--prefetch-weights`) was rebased onto b13190's new scheduler API and is not yet re-validated on
   real GPUs: treat it as experimental.
 * Windows + CUDA Toolkit install can leave two NVIDIA driver versions on a two-GPU system (device error code 31) —

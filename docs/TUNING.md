@@ -91,6 +91,19 @@ The MTP draft context needs its own KV cache and compute buffers. Moving it to a
 With a draft of only 2 tokens there is little for AMRF to adapt, and its bookkeeping costs more than it saves:
 turn it off for `n-max 2`; keep it for longer drafts (code, structured output), where acceptance varies a lot.
 
+### Which second card for the MTP head, and why not split the model
+
+| RTX 3060 by CUDA + second card | tok/s | tok/s with a 9k prompt |
+|---|---|---|
+| MTP head on a GTX 1650 (CUDA) | **59.4** | **62.2** |
+| MTP head on an RX 580 (Vulkan, same process, CUDA + Vulkan build) | 54.2 | 57.7 |
+| Model layers 95 % on the 3060 / 5 % on the RX 580 | 21.9 | 21.3 |
+| Model layers 90 % / 10 % | 17.6 | 17.0 |
+
+Moving even 5 % of the layers to a second card more than halves the speed: every token has to cross PCIe twice and
+wait for the slower card. Keep the whole model (minus a few expert layers in RAM) on the fast card and give the
+second card only the MTP draft.
+
 ## 6. Smaller micro-batch to fit more in VRAM (`-ub`)
 
 `-ub 2048` reserves ~650 MB of compute buffers on the main GPU. With `-ub 512 -b 2048` the prompt speed is still
@@ -114,4 +127,7 @@ turn it off for `n-max 2`; keep it for longer drafts (code, structured output), 
   model. If a card is on a riser, try forcing that port to PCIe Gen1/Gen2 in the BIOS.
 * **Two CUDA GPUs with the layers split between them crash at warm-up** (`ggml-cuda.cu:117: CUDA error`) in our
   b13190 build; put only the MTP draft on the second card (`--device-draft CUDA1`) instead.
+* **Mining risers powered by a separate PSU need a common ground.** With the riser on its own PSU and only the USB
+  cable as ground, the card never appeared on the PCIe bus (and a GPU was burned earlier for the same reason).
+  Power the riser from the main PSU, or tie the grounds of both PSUs with a thick wire before powering on.
 * **UPS**: two GPUs loading a model draw a large spike; our UPS could not handle it and cut the power.

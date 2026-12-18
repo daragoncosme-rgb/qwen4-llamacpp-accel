@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:19:07 +0100
+Subject: [PATCH] CUDA : stage the copies between GPUs without peer
+ access through pinned host memory
+
+Without P2P (e.g. two different consumer cards on Windows) cudaMemcpyPeerAsync is staged by the driver and blocks the host until the source GPU finishes its queued work. With a graph that alternates between the GPUs in every layer (--override-tensor) the host cannot queue ahead and both GPUs wait for it. The copy now goes device->host on the src stream and host->device on the dst stream through a pinned ring buffer ordered by events, so the host does not wait. GGML_CUDA_NO_STAGED_COPY=1 restores the peer copy.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 120 ++++++++++++++++++++++++++++++++
+ 1 file changed, 120 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index eeb6d076f..262297dba 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -89,6 +89,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <deque>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -3038,6 +3039,121 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
++// Copies between two GPUs that cannot access each other (no P2P, e.g. two different consumer cards on Windows):
++// cudaMemcpyPeerAsync is staged by the driver and blocks the host until the source GPU has finished all its queued
++// work, so with a graph that alternates between the GPUs (--override-tensor) the host can never queue ahead and both
++// GPUs wait for it in every layer. Here the copy is staged through a pinned host ring buffer with events instead:
++// device->host on the src stream, device->host->device ordered by an event, host->device on the dst stream. The host
++// never waits, except when the ring wraps over a copy still in flight. GGML_CUDA_NO_STAGED_COPY=1 disables it.
++struct ggml_cuda_stage_slot {
++    size_t      off;
++    size_t      n;
++    cudaEvent_t done; // recorded on the dst stream after the host->device copy (dst device)
++};
++
++struct ggml_cuda_stage_ring {
++    char * host = nullptr;
++    size_t size = 0;
++    size_t head = 0;
++    std::deque<ggml_cuda_stage_slot> inflight;
++    std::vector<cudaEvent_t> free_done;   // events of the dst device
++    std::vector<cudaEvent_t> free_d2h;    // events of the src device
++    std::deque<cudaEvent_t>  used_d2h;
++};
++
++static std::mutex           g_cuda_stage_mutex;
++static ggml_cuda_stage_ring g_cuda_stage[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
++
++static bool ggml_cuda_staged_copy_enabled() {
++    static const bool enabled = !ggml_cuda_env_flag("GGML_CUDA_NO_STAGED_COPY");
++    return enabled;
++}
++
++static bool ggml_cuda_can_access_peer_cached(int src_physical, int dst_physical) {
++    static int cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};   // 0 unknown, 1 yes, 2 no
++    int & c = cache[src_physical][dst_physical];
++    if (c == 0) {
++        int a = 0, b = 0;
++        if (cudaDeviceCanAccessPeer(&a, dst_physical, src_physical) != cudaSuccess) { a = 0; }
++        if (cudaDeviceCanAccessPeer(&b, src_physical, dst_physical) != cudaSuccess) { b = 0; }
++        (void) cudaGetLastError();
++        c = (a && b) ? 1 : 2;
++    }
++    return c == 1;
++}
++
++static cudaEvent_t ggml_cuda_stage_event(std::vector<cudaEvent_t> & pool, int device) {
++    if (!pool.empty()) {
++        cudaEvent_t e = pool.back();
++        pool.pop_back();
++        return e;
++    }
++    ggml_cuda_set_device(device);
++    cudaEvent_t e;
++    CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++    return e;
++}
++
++static bool ggml_cuda_staged_copy(ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst, void * dst, const void * src, size_t n) {
++    std::lock_guard<std::mutex> lock(g_cuda_stage_mutex);
++    ggml_cuda_stage_ring & r = g_cuda_stage[ctx_src->device][ctx_dst->device];
++
++    const size_t need = GGML_PAD(n, 256);
++    if (r.host == nullptr || need > r.size / 4) {
++        // (re)allocate: wait for everything in flight first
++        for (auto & s : r.inflight) { CUDA_CHECK(cudaEventSynchronize(s.done)); r.free_done.push_back(s.done); }
++        r.inflight.clear();
++        for (auto e : r.used_d2h) { r.free_d2h.push_back(e); }
++        r.used_d2h.clear();
++        if (r.host) { CUDA_CHECK(cudaFreeHost(r.host)); r.host = nullptr; }
++        size_t size = 64u << 20;
++        while (size < need * 4) { size *= 2; }
++        if (cudaMallocHost((void **) &r.host, size) != cudaSuccess) {
++            (void) cudaGetLastError();
++            r.host = nullptr; r.size = 0;
++            return false;
++        }
++        r.size = size;
++        r.head = 0;
++    }
++
++    if (r.head + need > r.size) {
++        r.head = 0;
++    }
++    // free the oldest copies still using the part of the ring that this copy needs
++    while (!r.inflight.empty()) {
++        const auto & s = r.inflight.front();
++        const bool overlap = s.off < r.head + need && r.head < s.off + s.n;
++        if (!overlap && r.inflight.size() < 256) {
++            break;
++        }
++        CUDA_CHECK(cudaEventSynchronize(s.done));
++        r.free_done.push_back(s.done);
++        r.inflight.pop_front();
++        if (!r.used_d2h.empty()) { r.free_d2h.push_back(r.used_d2h.front()); r.used_d2h.pop_front(); }
++    }
++
++    char * stage = r.host + r.head;
++
++    // device -> host on the src stream
++    cudaEvent_t d2h = ggml_cuda_stage_event(r.free_d2h, ctx_src->device);
++    ggml_cuda_set_device(ctx_src->device);
++    CUDA_CHECK(cudaMemcpyAsync(stage, src, n, cudaMemcpyDeviceToHost, ctx_src->stream()));
++    CUDA_CHECK(cudaEventRecord(d2h, ctx_src->stream()));
++
++    // host -> device on the dst stream, after the first half
++    cudaEvent_t done = ggml_cuda_stage_event(r.free_done, ctx_dst->device);
++    ggml_cuda_set_device(ctx_dst->device);
++    CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), d2h, 0));
++    CUDA_CHECK(cudaMemcpyAsync(dst, stage, n, cudaMemcpyHostToDevice, ctx_dst->stream()));
++    CUDA_CHECK(cudaEventRecord(done, ctx_dst->stream()));
++
++    r.inflight.push_back({ r.head, need, done });
++    r.used_d2h.push_back(d2h);
++    r.head += need;
++    return true;
++}
++
+ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+@@ -3080,6 +3196,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+         if (src_physical == dst_physical) {
+             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
++        } else if (ggml_cuda_staged_copy_enabled() && !ggml_cuda_can_access_peer_cached(src_physical, dst_physical) &&
++                   ggml_cuda_staged_copy(cuda_ctx_src, cuda_ctx_dst, dst->data, src->data, ggml_nbytes(dst))) {
++            // staged through pinned host memory: the dst stream already waits for it (see ggml_cuda_staged_copy)
++            return true;
+         } else {
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;

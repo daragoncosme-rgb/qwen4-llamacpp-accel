@@ -5,7 +5,8 @@ All patches apply on top of llama.cpp **b13190** (`e43fe3ba5c48839c749b328a44ea3
 line the server behaves exactly like upstream llama.cpp b13190.
 
 Every patch is self-contained and can be proposed upstream on its own (0020 and 0021 also apply alone on plain
-llama.cpp).
+llama.cpp). Patches 0022–0024 change behaviour by default, but only in a setup that upstream handled slowly (two GPUs
+that alternate in every layer); each has an environment variable that restores the upstream path.
 
 | # | Patch | What it does | Options |
 |---|---|---|---|
@@ -18,6 +19,9 @@ llama.cpp).
 | 7 | `0012` dynamic vocabulary slots | N extra rows in the reduced LM head for context tokens that are outside the subset (prompt and generated text), recycled oldest first. Helps with long prompts (code, documents). | `--spec-draft-vocab-dyn N` |
 | 8 | `0020` scheduler profiling | `GGML_SCHED_PROFILE=1` prints, per backend, splits, time spent copying split inputs and host weights (with bytes and GiB/s) and launching compute; `=2` also synchronizes after each split (exact compute time, no overlap). | env `GGML_SCHED_PROFILE` |
 | 9 | `0021` prefetch of host weights (**experimental**) | With op offload (experts kept in RAM), the scheduler uploads the host weights of the *next* split while the current one computes (double-buffered, event-synchronized). Vulkan implements it with its transfer queue. Only for large ubatches (prompt processing) and not together with the MoE cache. Needs pinned memory (`--load-mode none`) to overlap. | `--prefetch-weights`, `--prefetch-weights-min-batch N` (default 512), env `LLAMA_PREFETCH_WEIGHTS=1` |
+| 10 | `0022` scheduler events without pipeline parallelism | Without pipeline parallelism (for example with `--override-tensor` putting some layers' experts on a second GPU) the scheduler had no events and blocked the host with `ggml_backend_synchronize` on every backend change before copying the inputs of a split. Now the split inputs wait on the device (`ggml_backend_event_wait`), so the host can queue the whole graph while the GPUs alternate layer by layer. | on by default; env `GGML_SCHED_SYNC=1` restores the host sync |
+| 11 | `0023` skip samplers that their parameters disable | An inactive DRY, XTC, typical-p, top-n-sigma or penalties sampler does nothing, but having no backend implementation it ended the part of the chain that runs on the GPU (`--backend-sampling`), so top-k / top-p / min-p / temperature stayed on the CPU. Inactive samplers are no longer added. | always on, output unchanged |
+| 12 | `0024` CUDA: staged copies between GPUs without P2P | Without peer access (two different consumer cards on Windows) `cudaMemcpyPeerAsync` is staged by the driver and blocks the host until the source GPU finishes its queued work, so with a graph that alternates between the GPUs both cards end up waiting for the host. The copy now goes device→host on the source stream and host→device on the destination stream through a pinned ring buffer ordered by events; the host only waits if the ring wraps over a copy still in flight. | on by default (only without P2P); env `GGML_CUDA_NO_STAGED_COPY=1` restores the peer copy |
 
 ## Correctness
 
@@ -32,3 +36,9 @@ Upstream reworked `ggml_backend_sched` split inputs (`struct ggml_backend_sched_
 `ggml_backend_sched_split_input_requires_copy`, `ggml_backend_sched_copy_input`). Patches 0020 and 0021 were
 rebased onto that API. The prefetch path (0021) has not yet been re-validated on real GPUs after this rebase,
 which is why it is marked experimental.
+
+## Regenerated series (December 2026)
+
+All 12 patches were regenerated with `git format-patch` from the branch that builds our binaries (`custom-b13190`,
+base `e43fe3ba`). The code of patches 0001–0021 is unchanged; only line offsets in the hunk headers moved, and with
+the old files patch 0022 no longer applied. The full series was checked with `git apply` on a clean b13190 checkout.

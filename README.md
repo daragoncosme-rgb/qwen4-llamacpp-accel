@@ -7,8 +7,9 @@ on real chat requests, not synthetic prompts.
 
 This repository contains:
 
-* **9 patches for llama.cpp** (base tag `b13190`) that speed up MTP speculative decoding and add profiling and
-  weight-prefetch tools — all off by default, output text unchanged ([docs/PATCHES.md](docs/PATCHES.md));
+* **12 patches for llama.cpp** (base tag `b13190`) that speed up MTP speculative decoding, remove host waits when
+  two GPUs alternate layer by layer, and add profiling and weight-prefetch tools — output text unchanged
+  ([docs/PATCHES.md](docs/PATCHES.md));
 * **scripts** to fetch llama.cpp, apply the patches and build it for **CUDA**, **Vulkan** or **CUDA + Vulkan** on
   Windows and Linux ([scripts/](scripts));
 * **the tuning guide**: every setting we changed, why it matters and what it gave, with the measurements
@@ -31,6 +32,16 @@ Context 38,928 tokens, KV cache q8_0.
 | All experts on GPU, RTX 3060 first, `-ts 90,10`, MTP n-max 2 | Vulkan | 18.8 | 327 | 18.9 |
 | RTX 3060 alone, `-ncmoe 6`, no MTP | CUDA | 51.8 | 1081 | 51.3 |
 | **RTX 3060 + MTP head on a GTX 1650**, `-ncmoe 7`, n-max 2 | **CUDA** | **59.4** | **984** | **62.2** |
+
+### Update (16–18 December 2026)
+
+* **Patches 0022–0024** (no host waits between two GPUs that alternate in every layer): **64.0 → 65.7 tok/s**
+  (second run 65.4) on our current two-GPU setup (some expert layers on the GTX 1650 with `--override-tensor`,
+  MTP n-max 2). The same patches on the newer llama.cpp b13388 gave 62.7 tok/s, so we stay on b13190.
+* **Code generation**: while the model writes source code we see **~200 tok/s** live with the same setup. MTP drafts
+  2 tokens and nearly all of them are accepted on code, so each step yields ~3 tokens (3 × ~65). We **forecast
+  ~250 tok/s** for code with `--spec-draft-n-max 3`/`4` — not measured yet; for normal chat n-max 2 stays the
+  best. Details in [docs/TUNING.md](docs/TUNING.md#8-code-generation-mtp-nearly-triples-the-speed).
 
 The step-by-step story (and why each change works) is in [docs/TUNING.md](docs/TUNING.md).
 
@@ -93,8 +104,12 @@ respect the model's license.
 | `--spec-draft-profile` | timers of the MTP pipeline (analysis only) |
 | `GGML_SCHED_PROFILE=1/2` | per-backend split / copy / compute profile (analysis only) |
 | `--prefetch-weights`, `--prefetch-weights-min-batch N` | experimental: upload the next split's RAM weights while computing |
+| `GGML_SCHED_SYNC=1` | turns off 0022 (scheduler events without pipeline parallelism) |
+| `GGML_CUDA_NO_STAGED_COPY=1` | turns off 0024 (staged GPU↔GPU copies without P2P) |
 
-Details in [docs/PATCHES.md](docs/PATCHES.md). Without these options the patched build behaves like upstream b13190.
+Details in [docs/PATCHES.md](docs/PATCHES.md). Without these options the patched build behaves like upstream b13190,
+except for 0022–0024, which only change how the work is queued (same output; each can be turned off with its
+environment variable).
 
 ## Known issues
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:10:00 +0100
-Subject: [PATCH 5/9] speculative : add MTP profiling counters
+Subject: [PATCH] speculative : add MTP profiling counters
  (--spec-draft-profile)
 
 Optional instrumentation of the draft-mtp drafter, printed at the end of
@@ -22,7 +22,7 @@ not for final benchmarks.
  create mode 100644 common/speculative-profile.h
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 1b1fbc0e1ddf620d6ca4f4f26c20dfad8c288aef..6a9c6ddca1e53744fbd4b66c9f9b5382a3450d61 100644
+index 1b1fbc0e1..6a9c6ddca 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -4313,6 +4313,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -41,7 +41,7 @@ index 1b1fbc0e1ddf620d6ca4f4f26c20dfad8c288aef..6a9c6ddca1e53744fbd4b66c9f9b5382
          {"--spec-draft-sampling"}, "{greedy,probabilistic}",
          string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
 diff --git a/common/common.h b/common/common.h
-index cac7487ced1640cea0e028621b8ce9ed79e9ab06..a3b443100cb0998ef576f4679fa105ce04426b1f 100644
+index cac7487ce..a3b443100 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -358,6 +358,8 @@ struct common_params_speculative_draft {
@@ -55,7 +55,7 @@ index cac7487ced1640cea0e028621b8ce9ed79e9ab06..a3b443100cb0998ef576f4679fa105ce
      llama_context * ctx_tgt = nullptr;
 diff --git a/common/speculative-profile.h b/common/speculative-profile.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba3c5d35fca2efaf154dbfc0429ed3dc6c219b53
+index 000000000..ba3c5d35f
 --- /dev/null
 +++ b/common/speculative-profile.h
 @@ -0,0 +1,76 @@
@@ -136,7 +136,7 @@ index 0000000000000000000000000000000000000000..ba3c5d35fca2efaf154dbfc0429ed3dc
 +    }
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 8245c60c995638f4686b7ceebeba1a8d9dcd9cb0..eda214b173ed21160890aa2972ad731b13944151 100644
+index 8245c60c9..eda214b17 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1,4 +1,5 @@

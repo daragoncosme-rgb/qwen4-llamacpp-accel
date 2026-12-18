@@ -14,3 +14,7 @@
 # 8-9. PLEP: scheduler profiling and prefetch of host weights (experimental)
 0020-ggml-backend-scheduler-profiling-of-the-split-inputs.patch
 0021-ggml-backend-vulkan-llama-prefetch-the-host-weights-.patch
+# 10-12. two GPUs that alternate in every layer (--override-tensor): no host waits between them
+0022-ggml-backend-scheduler-events-without-pipeline-paral.patch
+0023-common-do-not-add-samplers-that-their-parameters-dis.patch
+0024-CUDA-stage-the-copies-between-GPUs-without-peer-acce.patch

@@ -1,4 +1,4 @@
-# How we got from 7.8 to 50+ tokens/s — and why each step works
+# How we got from 7.8 to 60+ tokens/s (≈200 on code) — and why each step works
 
 Everything below was measured on a real desktop, one change at a time, with
 [`scripts/bench/run-variants.ps1`](../scripts/bench/run-variants.ps1):
@@ -108,6 +108,51 @@ second card only the MTP draft.
 
 `-ub 2048` reserves ~650 MB of compute buffers on the main GPU. With `-ub 512 -b 2048` the prompt speed is still
 ~1000 tok/s on CUDA and that memory goes to experts instead.
+
+## 7. Two GPUs that alternate in every layer: remove the host waits (patches 0022–0024)
+
+Our daily setup now keeps the experts of a few early layers on the GTX 1650 instead of in system RAM, with
+`--override-tensor "blk\.[0-9]\.ffn_.*_exps\.=CUDA1"` (`--device CUDA0,CUDA1 -ts 1,0`, MTP head as before,
+context 62,000, KV q8_0, `--backend-sampling`). The graph then crosses from one GPU to the other in every one of
+those layers, and upstream made the CPU wait at every crossing:
+
+* the scheduler only used events with pipeline parallelism, so without it the host called
+  `ggml_backend_synchronize` before copying the inputs of each split (**0022**);
+* with two different consumer cards on Windows there is no peer access, and `cudaMemcpyPeerAsync` blocks the host
+  until the source GPU has finished all its queued work (**0024**);
+* an inactive DRY/XTC/typical sampler cut the GPU sampling chain short, so top-k/top-p/min-p/temp ran on the CPU
+  (**0023**, matters with `--backend-sampling`).
+
+| Same model and setup, generation of a chat answer | tok/s |
+|---|---|
+| llama.cpp b13190 + patches 0001–0021 | 64.0 |
+| **b13190 + patches 0001–0024** | **65.7** (second run: 65.4) |
+| llama.cpp b13388 + the same patches | 62.7 |
+
+A small gain (+2.7 %), but free: the GPUs no longer wait for the CPU between layers. Newer upstream (b13388) was
+slower here, so the base stays b13190.
+
+## 8. Code generation: MTP nearly triples the speed
+
+With `--spec-type draft-mtp --spec-draft-n-max 2` every step verifies the normal token plus up to 2 drafted
+ones. On chat text the drafts are often wrong (~40–45 % per position, section 3), but **source code is very
+predictable** (indentation, brackets, repeated identifiers, boilerplate), so almost every draft is accepted and each
+step yields ~3 tokens:
+
+| What the model is writing (same server, same settings) | tok/s |
+|---|---|
+| Chat text / reasoning (Spanish, English) | ~60–65 |
+| **Source code** (observed live in December 2026 while an agent wrote a game) | **~200** |
+
+The ~200 tok/s was read from the live speed shown during generation, not from a benchmark run, so it depends on
+the code being written.
+
+**Forecast (not measured yet):** a longer draft for code. With `--spec-draft-n-max 4` a step can yield up to
+5 tokens; with ~85 % acceptance per position on code the expected yield is ~3.7 tokens per step
+(1 + 0.85 + 0.85² + 0.85³ + 0.85⁴), and each step costs a little more (longer verification batch). We estimate
+**~250 tok/s on code** with n-max 3–4, keeping AMRF (`--spec-draft-adaptive`) on so the depth falls back to 1–2 on
+chat text, where section 3 showed that n-max 3 is slower. To be confirmed with
+[`run-variants.ps1`](../scripts/bench/run-variants.ps1) and a code-writing prompt.
 
 ## Pitfalls we hit (and how to fix them)
 

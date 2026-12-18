@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 11:00:00 +0100
-Subject: [PATCH 8/9] ggml-backend : scheduler profiling of the split inputs
+Subject: [PATCH] ggml-backend : scheduler profiling of the split inputs
  (GGML_SCHED_PROFILE)
 
 GGML_SCHED_PROFILE=1 accumulates, per backend, the number of splits and the
@@ -17,7 +17,7 @@ No change when the variable is not set.
  1 file changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 815e64574fae5063c1f129d67ae25a6899008be2..0b0cff526a04007ba5b4c85bbb0f2d00bee89b31 100644
+index 815e64574..0b0cff526 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1261,6 +1261,23 @@ struct ggml_backend_sched {

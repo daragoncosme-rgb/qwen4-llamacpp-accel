@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:31:00 +0100
-Subject: [PATCH 2/9] common : add the AMRF adaptive draft depth controller
+Subject: [PATCH] common : add the AMRF adaptive draft depth controller
 
 Adaptive MTP Rejection Feedback (AMRF): a small host-only controller that
 learns, per sequence, the conditional acceptance of each draft position
@@ -27,7 +27,7 @@ Includes a simulation test (test-speculative-adaptive).
  create mode 100644 tests/test-speculative-adaptive.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..8749fca244d8c8874fc91796e1ad09af7be710e7 100644
+index c454f6bb3..8749fca24 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -111,6 +111,8 @@ add_library(${TARGET}
@@ -40,7 +40,7 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..8749fca244d8c8874fc91796e1ad09af
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9db87a1455bfea1279622443a94a5d11..1b1fbc0e1ddf620d6ca4f4f26c20dfad8c288aef 100644
+index bd8b7c4e9..1b1fbc0e1 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -4303,6 +4303,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -52,7 +52,7 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..1b1fbc0e1ddf620d6ca4f4f26c20dfad
          {"--spec-draft-backend-sampling"},
          {"--no-spec-draft-backend-sampling"},
 diff --git a/common/common.h b/common/common.h
-index 6f13389fd8fe98c05967aa1bd8c5b178e398ef97..cac7487ced1640cea0e028621b8ce9ed79e9ab06 100644
+index 6f13389fd..cac7487ce 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -396,6 +396,8 @@ struct common_params_speculative_ngram_cache {
@@ -75,7 +75,7 @@ index 6f13389fd8fe98c05967aa1bd8c5b178e398ef97..cac7487ced1640cea0e028621b8ce9ed
      }
 diff --git a/common/speculative-adaptive.cpp b/common/speculative-adaptive.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..733ad1522166a881309067d062e14ff47660bdce
+index 000000000..733ad1522
 --- /dev/null
 +++ b/common/speculative-adaptive.cpp
 @@ -0,0 +1,276 @@
@@ -357,7 +357,7 @@ index 0000000000000000000000000000000000000000..733ad1522166a881309067d062e14ff4
 +}
 diff --git a/common/speculative-adaptive.h b/common/speculative-adaptive.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad942fae5d7284f8344bf86bf63782b998610c0d
+index 000000000..ad942fae5
 --- /dev/null
 +++ b/common/speculative-adaptive.h
 @@ -0,0 +1,94 @@
@@ -456,7 +456,7 @@ index 0000000000000000000000000000000000000000..ad942fae5d7284f8344bf86bf63782b9
 +struct common_params;
 +void common_speculative_adaptive_add_args(const std::function<void(common_arg)> & add_opt);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b8780411b0e01c228016ef257ea52d9e67..f91c9c6605e7427475726879b36b5442180bbadd 100644
+index 034a53b87..f91c9c660 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -318,6 +318,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -469,7 +469,7 @@ index 034a53b8780411b0e01c228016ef257ea52d9e67..f91c9c6605e7427475726879b36b5442
      peg-parser/simple-tokenize.cpp
 diff --git a/tests/test-speculative-adaptive.cpp b/tests/test-speculative-adaptive.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ad4538c2d6525ce30a6a26a8559ed41a0a1bdbf
+index 000000000..4ad4538c2
 --- /dev/null
 +++ b/tests/test-speculative-adaptive.cpp
 @@ -0,0 +1,119 @@

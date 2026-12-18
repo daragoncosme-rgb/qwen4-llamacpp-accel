@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:32:00 +0100
-Subject: [PATCH 3/9] speculative : apply the AMRF depth cap to draft-mtp and
+Subject: [PATCH] speculative : apply the AMRF depth cap to draft-mtp and
  draft-simple
 
 When --spec-draft-adaptive is enabled, common_speculative_draft asks the
@@ -20,7 +20,7 @@ option disabled no drafter code path changes.
  2 files changed, 80 insertions(+), 3 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index af124ebe44ceebdbbf13ba54b8343a40121e0231..8245c60c995638f4686b7ceebeba1a8d9dcd9cb0 100644
+index af124ebe4..8245c60c9 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -439,7 +439,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -160,7 +160,7 @@ index af124ebe44ceebdbbf13ba54b8343a40121e0231..8245c60c995638f4686b7ceebeba1a8d
 +    }
  }
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f356096c5e54352783ad279ed3fba96819..fd0d780d44ef8ee3e2a1909f28cd0e16dde4c7d2 100644
+index 949114f35..fd0d780d4 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -79,6 +79,9 @@ struct common_speculative_draft_params {

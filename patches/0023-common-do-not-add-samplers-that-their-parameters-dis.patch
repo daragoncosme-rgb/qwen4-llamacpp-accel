@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:44:13 +0100
+Subject: [PATCH] common : do not add samplers that their parameters
+ disable
+
+An inactive DRY, XTC, typical or top-n-sigma sampler does nothing but, having no backend implementation, it ended the part of the chain that runs on the backend (--backend-sampling), so top-k, top-p, min-p and temperature stayed on the CPU.
+---
+ common/sampling.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..40b5abce5 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -353,7 +353,25 @@ struct common_sampler * common_sampler_init(
+ 
+         bool use_adaptive_p = false; // see below
+ 
++        // samplers that are disabled by their parameters are not added: they do nothing, and a sampler without
++        // backend support (e.g. DRY, XTC, typical) ends the part of the chain that runs on the backend
++        // (--backend-sampling), so an inactive one would keep top-k/top-p/min-p/temp on the CPU
++        auto is_active = [&](common_sampler_type t) -> bool {
++            switch (t) {
++                case COMMON_SAMPLER_TYPE_DRY:         return params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0;
++                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: return params.top_n_sigma > 0.0f;
++                case COMMON_SAMPLER_TYPE_XTC:         return params.xtc_probability > 0.0f;
++                case COMMON_SAMPLER_TYPE_TYPICAL_P:   return params.typ_p < 1.0f;
++                case COMMON_SAMPLER_TYPE_PENALTIES:   return params.penalty_last_n != 0 &&
++                                                             (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f);
++                default:                              return true;
++            }
++        };
++
+         for (const auto & cnstr : params.samplers) {
++            if (!is_active(cnstr)) {
++                continue;
++            }
+             switch (cnstr) {
+                 case COMMON_SAMPLER_TYPE_DRY:
+                     {

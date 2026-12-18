@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:33:00 +0100
-Subject: [PATCH 4/9] server : report the exact draft verification result
+Subject: [PATCH] server : report the exact draft verification result
  (AMRF)
 
 Call common_speculative_feedback once per verified draft, with the number
@@ -13,7 +13,7 @@ token sampled at the rejection and would bias the statistics.
  1 file changed, 7 insertions(+)
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 906cc3e0506bcc67d57eae10a887cf03b5f16af9..f3e0d905249391af6d63cc891da582b9d6508a5e 100644
+index 906cc3e05..f3e0d9052 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -4968,6 +4968,9 @@ private:

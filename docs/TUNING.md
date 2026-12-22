@@ -1,4 +1,4 @@
-# How we got from 7.8 to 60+ tokens/s, and to four agents at once — and why each step works
+# How we got from 7.8 to 60+ tokens/s (200+ when editing code), and to four agents at once — and why each step works
 
 Everything below was measured on a real desktop, one change at a time, with
 [`scripts/bench/run-variants.ps1`](../scripts/bench/run-variants.ps1):
@@ -133,25 +133,34 @@ A small gain (+2.7 %), but free: the GPUs no longer wait for the CPU between lay
 slower here, so the base stayed b13190 until 22 December. (It turned out later that experts computed on the CPU hide or
 exaggerate the differences between engines: see section 9.)
 
-## 8. Code generation and MTP
+## 8. Code: 200+ tokens/s when the model edits existing files
 
-With `--spec-type draft-mtp --spec-draft-n-max 2` every step verifies the normal token plus up to 2 drafted
-ones. On chat text the drafts are often wrong (~40–45 % per position, section 3), but **source code is very
-predictable** (indentation, brackets, repeated identifiers, boilerplate), so almost every draft is accepted and each
-step yields ~3 tokens:
+While an agent works on a real project we see 200–250 tok/s on the live counter. An earlier version of this page credited the MTP head. **That was
+wrong**: with 2 draft tokens a step yields at most 3 tokens, which cannot reach that speed here. What does it is **`--spec-default`**, the n-gram
+drafts of llama.cpp: when the model writes again something that is already in the context (a file it is editing), it proposes the
+next 48–64 tokens at once and the GPU verifies them in a single batch.
 
-| What the model is writing (same server, same settings) | tok/s |
-|---|---|
-| Chat text / reasoning (Spanish, English) | ~60–65 |
-| **Source code** (observed live in December 2026 while an agent wrote a game) | **~200** |
+Measured with [`run-agents.py`](../scripts/bench/run-agents.py), one agent, `feee865c` + 17 patches. "Edit" = return a 28,000-character file with one small
+change (`--edit`, 2,500 tokens). "New code" = the normal mode (tests, refactors, comments; 3 answers, median and maximum). "Wall" includes reading the prompt.
 
-The ~200 tok/s was read from the live speed shown during generation, not from a benchmark run, so it depends on
-the code being written.
+| One agent | edit: tok/s | edit: wall | new code: tok/s (max) | new code: wall |
+|---|---|---|---|---|
+| **62K context, experts of layers 0–9 on the GTX 1650, MTP 2 + `--spec-default`** | **210** | 26.3 s | **73.7** (249) | 26.7 s |
+| the same without MTP | 209 | 25.9 s | 55.7 (239) | 30.7 s |
+| the same, n-gram drafts of 14 instead of 64, no MTP | 141 | 31.6 s | 56.3 (149) | 31.9 s |
+| 230K context, MoE cache (section 9), no drafts | 64 | 47.5 s | – | – |
+| 230K, MTP 2 | 77 | 43.1 s | 61.5 (74) | 31.9 s |
+| 230K, `--spec-default` | 141 | 25.0 s | – | – |
+| 230K, MTP 2 + `--spec-default` | 139 | 28.5 s | 67.9 (154) | 27.6 s |
+| 230K, MTP 2 + n-gram drafts of 14 | 161 / 161 | 26.0 / 26.1 s | 69.7 / 69.3 (145) | 27.2 / 27.2 s |
+| **230K, n-gram drafts of 14, no MTP** | **166 / 165** | **22.4 / 22.6 s** | 64.0 / 63.7 (158) | **25.4 / 25.4 s** |
 
-**Correction (22 December 2026).** An earlier version of this page forecast ~250 tok/s on code with `--spec-draft-n-max 3`/`4`.
-**The benchmark does not support it.** With a repeatable code-writing test (`run-agents.py`, real source files, answers that
-rewrite them) one agent gets **65–72 tok/s**, and with several agents every extra draft token makes it slower (section 11).
-The ~200 tok/s above was a reading of the live counter on very repetitive code; we have not reproduced it.
+* **Keep `--spec-default` (or an n-gram draft) on for coding with one agent.** It also helped with new code (61.5 → 67.9 tok/s at 230K), which always repeats something.
+* With the experts on the GPUs, long drafts win. With the MoE cache, **short ones** do: batches of more than 32 tokens do not use the cache and have
+  to bring the experts through PCIe. `--spec-type ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 14` was the best of
+  7, 14, 30 and 64 (7 and 30 measured with MTP 2: 138 and 144); matching 12 tokens instead of 24 was worse (122).
+* The MTP head helps with new code and hardly at all with edits, and it makes reading the prompt slower.
+* The table without a second value is a single run, and a download was running on the PC.
 
 ---
 
@@ -242,6 +251,18 @@ it is already busy.
 When the MTP head is inside the model file, `--device-draft` is **ignored**: the head stays where the target model puts it. To run it on
 another card, pass a separate GGUF of the head with `-md` and send the built-in block to RAM (`blk\.40\..*=CPU` for this model).
 
+These tables were measured without n-gram drafts, except the 62K profile, and with short files. **For editing files, n-gram drafts change the picture: see
+[section 8](#8-code-200-tokenss-when-the-model-edits-existing-files).** With four agents (230K, no MTP; one run each):
+
+| 4 agents, total tok/s | edit | new code |
+|---|---|---|
+| no drafts | 80.6 | 77.0 |
+| **`--spec-default`** | **94.1** | 74.0 |
+| n-gram drafts of 14 | 92.5 | 74.4 |
+| MTP 2 + `--spec-default` | 77.4 | – |
+
+So `--spec-default` is worth it when the agents mostly edit (+17 %), and costs ~4 % when everything they write is new.
+
 Other draft models we tried with one agent: a DFlash draft for Qwen4 gave 42.4 tok/s with 3 tokens and ~36 with 5 (with four
 agents 9.1–9.9 per agent), and a DFlash draft made for Qwen3.6 had 0 % acceptance on Qwen4. `--spec-default` (n-gram drafts) on top of
 MTP 2 raised the total of four agents from 52.9 to 66.7 on code full of repetitions, still below no drafts at all (74.7 there).
@@ -262,7 +283,7 @@ enough: saving a prompt to the prompt cache pinned host memory, which waits for 
 Where to run the projector (one 1920x1080 image): CPU 54.8 s, GTX 1650 27.1 s, GTX 1050 Ti 21.7 s. If small text in the image does not matter,
 `--image-max-tokens 1024` cut the GTX 1650 to 11.1 s.
 
-## 13. The two profiles
+## 13. The profiles
 
 Engine: this repository. Environment: `GGML_CUDA_NO_BATCH_PIN=1`. The layer list is for our IQ2_S file only.
 
@@ -275,11 +296,21 @@ llama-server -m Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --mmproj mmproj.gguf -np
   --override-tensor "blk\.(3|7|8|9|10|11|12|13|14|15|17|20|21|22|23|24|25|29|30|31|33|34|37|39)\.ffn_.*_exps\.=CPU"
 ```
 
-**One agent** — the same with `-np 1 --mmproj-device CUDA2`, `,blk\.40\..*=CPU` added to `--override-tensor`, and:
+Add `--spec-default` when the agents mostly edit existing files.
+
+**One agent, 230K** — the same with `-np 1` and:
 
 ```
-  -md mtp-Qwen4-35B-A3B-Q4_0.gguf -ngld 99 --device-draft CUDA1 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1
-  -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 256
+  --spec-type ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 14
+```
+
+**One agent, 62K** — the fastest at generating, when the context is enough. No MoE cache; the experts of ten layers go to the GTX 1650:
+
+```
+llama-server -m Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --mmproj mmproj.gguf -np 1 -c 62000 -ngl 99 -t 6 -tb 12 -fit off
+  -fa auto -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 --poll 90 --lazy-mode on --backend-sampling
+  --device CUDA0,CUDA1 -ts 1,0 --mmproj-device CUDA1 --override-tensor "blk\.[0-9]\.ffn_.*_exps\.=CUDA1"
+  --spec-default --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 256
 ```
 
 ### The current base of this repository
@@ -288,7 +319,7 @@ The series in [`patches/`](../patches) is now on llama.cpp master of 22 December
 all 17 patches (CUDA 12.9, Windows), next to the engine of the previous tables. The last two values of each engine with four agents were
 measured alternating both; a download was running on the PC during the runs of the new engine:
 
-| Engine | 4 agents, total tok/s | 1 agent, tok/s | other two agents during a 1920x1080 image |
+| Engine | 4 agents, total tok/s | 1 agent (230K, MTP 2), tok/s | other two agents during a 1920x1080 image |
 |---|---|---|---|
 | **`feee865c` + 17 patches** | 79.8, 82.5, 82.0 | 71.4 | 82.8 |
 | `726e6340` + patches 0025–0029 | 82.9, 78.9, 82.3 | 71.5 | 82.2 |

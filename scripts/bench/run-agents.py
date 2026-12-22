@@ -8,6 +8,8 @@ The prompt of one agent therefore slows down the generation of the others, as in
         --base "-m model.gguf -ngl 99 -c 230000 -fa on -ctk q8_0 -ctv q8_0" --agents 4
 
 --variants: lines "name | arguments | ENV=value ENV2=value" (the environment is optional, '#' = comment).
+--edit:     one turn per agent: a large file (28,000 characters unless --chars says otherwise) that must be returned whole with one small
+            change, as when an agent edits a big project. Most of the answer is already in the context.
 --images:   instead of the turns, sends images (generated, no files needed) while two agents generate text and reports how
             much text they produced meanwhile. Needs --mmproj in the arguments.
 
@@ -20,6 +22,11 @@ TASKS = ['Rewrite this file with async/await where it makes sense. Return only t
          'Return the full code with documentation comments on every method. Only code.',
          'Write complete unit tests for this code. Only code.',
          'Split this code into smaller classes. Return only the code.']
+
+EDITS = ['Return this whole file again, unchanged except for one thing: add a null check to the first public method. Only the code.',
+         'Return this whole file again, unchanged except for one thing: rename the first private field. Only the code.',
+         'Return this whole file again, unchanged except for one thing: add a one-line comment above the first class. Only the code.',
+         'Return this whole file again, unchanged except for one thing: make the first class sealed. Only the code.']
 
 
 def call(port, path, body, timeout=900):
@@ -48,7 +55,7 @@ def bench_agents(a, port, source):
 
     def agent(i):
         piece = lambda k: source[(i * a.turns + k) * a.chars:(i * a.turns + k + 1) * a.chars]
-        p = '<|im_start|>user\n%s\n```\n%s\n```<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```\n' % (TASKS[i % len(TASKS)], piece(0))
+        p = '<|im_start|>user\n%s\n```\n%s\n```<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```\n' % ((EDITS if a.edit else TASKS)[i % len(TASKS)], piece(0))
         try:
             for t in range(a.turns):
                 r = complete(port, p, a.tokens, i)
@@ -109,14 +116,16 @@ def main():
     ap.add_argument('--variants', required=True)
     ap.add_argument('--source', help='a large text file with source code (at least agents*turns*chars characters)')
     ap.add_argument('--agents', type=int, default=4)
-    ap.add_argument('--turns', type=int, default=3)
-    ap.add_argument('--tokens', type=int, default=500, help='generated tokens per turn')
-    ap.add_argument('--chars', type=int, default=9000, help='characters of code in the first prompt of each agent')
+    ap.add_argument('--turns', type=int, help='default: 3, or 1 with --edit')
+    ap.add_argument('--tokens', type=int, help='generated tokens per turn (default: 500, or 2500 with --edit)')
+    ap.add_argument('--chars', type=int, help='characters of code in the first prompt of each agent (default: 9000, or 28000 with --edit)')
     ap.add_argument('--only', help='comma separated names of the variants to run')
+    ap.add_argument('--edit', action='store_true')
     ap.add_argument('--images', action='store_true')
     ap.add_argument('--port', type=int, default=8297)
     ap.add_argument('--out', default='results-agents.jsonl')
     a = ap.parse_args()
+    a.turns, a.tokens, a.chars = a.turns or (1 if a.edit else 3), a.tokens or (2500 if a.edit else 500), a.chars or (28000 if a.edit else 9000)
     if not a.images:
         if not a.source:
             ap.error('--source is required')
@@ -155,7 +164,7 @@ def main():
             p.wait()
             log.close()
             time.sleep(2)
-        r = {'name': name, 'agents': a.agents, **r}
+        r = {'name': name, 'agents': a.agents, **({'edit': True} if a.edit else {}), **r}
         print(json.dumps(r), flush=True)
         with open(a.out, 'a', encoding='utf-8') as f:
             f.write(json.dumps(r) + '\n')

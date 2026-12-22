@@ -47,10 +47,12 @@ Same PC plus a GTX 1650 and a GTX 1050 Ti; agents writing code; prompt processin
 * **Choose the cached layers by quant type.** Quants that mix types per layer split llama.cpp's MoE cache in small groups, and the
   layers of a group that is too small are silently computed on the CPU. [`moe-groups.py`](scripts/bench/moe-groups.py) finds the right ones
   ([why](docs/TUNING.md#9-the-moe-cache-with-a-mixed-quant-choose-the-layers-by-their-types)).
-* **One agent:** 71.5 tok/s on code with 230K of context and MTP 2 (65.6 before, with 62K).
+* **One agent editing a file: 210 tok/s** (answers of up to 249) with 62K of context, 166 tok/s with 230K. The key is `--spec-default` / n-gram drafts, not
+  the MTP head ([measurements](docs/TUNING.md#8-code-200-tokenss-when-the-model-edits-existing-files)). Writing new code: 64–74 tok/s.
+* **Four agents editing files:** `--spec-default` raises the total from 81 to 94 tok/s.
 * **Images no longer stop the other agents** (patches 0025–0026): 3.5 → 69 tok/s for the others while a 1080p image is encoded.
 * Measured on llama.cpp b13583 and on `726e6340` + patches 0025–0029. The current base with all 17 patches runs
-  at the same speed: 79.8–82.5 total with four agents, 71.4 with one
+  at the same speed: 79.8–82.5 total with four agents
   ([comparison](docs/TUNING.md#the-current-base-of-this-repository)).
 
 ### Update (16–18 December 2026)
@@ -58,9 +60,6 @@ Same PC plus a GTX 1650 and a GTX 1050 Ti; agents writing code; prompt processin
 * **Patches 0022–0024** (no host waits between two GPUs that alternate in every layer): **64.0 → 65.7 tok/s**
   (second run 65.4) on our current two-GPU setup (some expert layers on the GTX 1650 with `--override-tensor`,
   MTP n-max 2). The same patches on the newer llama.cpp b13388 gave 62.7 tok/s.
-* **Code generation**: we saw ~200 tok/s on the live counter while the model wrote very repetitive code. A repeatable benchmark gives
-  65–72 tok/s for one agent, and the ~250 tok/s we had forecast with longer drafts was not confirmed
-  ([details](docs/TUNING.md#8-code-generation-and-mtp)).
 
 The step-by-step story (and why each change works) is in [docs/TUNING.md](docs/TUNING.md).
 
@@ -161,6 +160,8 @@ For several agents at once (Python 3, no packages needed):
 python scripts/bench/run-agents.py --exe bin-cuda/llama-server.exe --source some-source-file.cs --agents 4 \
   --base "-m qwen4.gguf -ngl 99 -c 230000 -fa on -ctk q8_0 -ctv q8_0" --variants scripts/bench/agents-example.txt
 ```
+
+Add `--edit` to measure the editing of large files, or `--images` for images.
 
 ## Credits and license
 

@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:32:00 +0100
 Subject: [PATCH] speculative : apply the AMRF depth cap to draft-mtp and
  draft-simple
@@ -20,10 +21,10 @@ option disabled no drafter code path changes.
  2 files changed, 80 insertions(+), 3 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index af124ebe4..8245c60c9 100644
+index 65db85c4..dd36bfcc 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -439,7 +439,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -440,7 +440,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                  }
  
                  if ((params.n_max <= (int) result.size()) ||
@@ -33,7 +34,7 @@ index af124ebe4..8245c60c9 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2388,7 +2389,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2415,7 +2416,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  // also honour the per-call limit (remaining context / n_predict), like draft-simple: drafting past it
                  // only costs draft decodes whose tokens are truncated afterwards by common_speculative_draft
                  if (params.n_max <= (int) result.size() ||
@@ -43,7 +44,7 @@ index af124ebe4..8245c60c9 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2920,6 +2922,9 @@ struct common_speculative {
+@@ -2947,6 +2949,9 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -53,7 +54,7 @@ index af124ebe4..8245c60c9 100644
  };
  
  static common_ngram_map get_common_ngram_map(
-@@ -3548,6 +3553,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3578,6 +3583,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
      }
  
@@ -77,7 +78,7 @@ index af124ebe4..8245c60c9 100644
      return result.release();
  }
  
-@@ -3578,6 +3600,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+@@ -3608,6 +3630,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
          impl->begin(seq_id, prompt);
          impl->n_call_begin++;
      }
@@ -90,7 +91,7 @@ index af124ebe4..8245c60c9 100644
  }
  
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
-@@ -3617,13 +3645,26 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3647,13 +3675,26 @@ void common_speculative_draft(common_speculative * spec) {
          }
      }
  
@@ -118,7 +119,7 @@ index af124ebe4..8245c60c9 100644
          int n_drafting = 0;
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-@@ -3720,6 +3761,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3750,6 +3791,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -145,7 +146,7 @@ index af124ebe4..8245c60c9 100644
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
-@@ -3789,4 +3850,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -3819,4 +3880,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
                  str_stats.c_str(),
                  str_perf.c_str());
      }
@@ -160,7 +161,7 @@ index af124ebe4..8245c60c9 100644
 +    }
  }
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f35..fd0d780d4 100644
+index 949114f3..fd0d780d 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -79,6 +79,9 @@ struct common_speculative_draft_params {

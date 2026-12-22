@@ -1,8 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:44:12 +0100
-Subject: [PATCH] ggml-backend : scheduler events without pipeline
- parallelism (GGML_SCHED_SYNC=1 restores the host sync)
+Subject: [PATCH] ggml-backend : scheduler events without pipeline parallelism
+ (GGML_SCHED_SYNC=1 restores the host sync)
 
 Without pipeline parallelism (e.g. with --override-tensor) the scheduler had no events and blocked the host on every backend change (ggml_backend_synchronize) before copying the inputs of a split. With events the inputs wait on the device (ggml_backend_event_wait), so the host can queue the whole graph while the GPUs alternate in every layer.
 ---
@@ -10,7 +11,7 @@ Without pipeline parallelism (e.g. with --override-tensor) the scheduler had no 
  1 file changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index d430f2061..1450b789e 100644
+index b3f29566..dd794666 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1240,6 +1240,7 @@ struct ggml_backend_sched {
@@ -21,7 +22,7 @@ index d430f2061..1450b789e 100644
      ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
      struct ggml_tensor ** graph_inputs;
      int n_graph_inputs;
-@@ -2316,7 +2317,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2341,7 +2342,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
  
      // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
      ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
@@ -30,7 +31,7 @@ index d430f2061..1450b789e 100644
              ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
              ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
          ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-@@ -2696,6 +2697,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2786,6 +2787,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->n_backends = n_backends;
      sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
@@ -39,9 +40,9 @@ index d430f2061..1450b789e 100644
 +        sched->single_copy_events = !(sync_env && atoi(sync_env) != 0);
 +    }
  
-     // initialize hash table
-     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
-@@ -2733,7 +2738,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     ggml_backend_sched_set_graph_size(sched, graph_size);
+ 
+@@ -2808,7 +2813,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
          ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
          sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
  

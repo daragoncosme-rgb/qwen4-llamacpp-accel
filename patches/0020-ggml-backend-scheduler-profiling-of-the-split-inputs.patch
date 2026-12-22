@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 11:00:00 +0100
 Subject: [PATCH] ggml-backend : scheduler profiling of the split inputs
  (GGML_SCHED_PROFILE)
@@ -17,7 +18,7 @@ No change when the variable is not set.
  1 file changed, 82 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 815e64574..0b0cff526 100644
+index 2e7e0ed7..dcfb3143 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1261,6 +1261,23 @@ struct ggml_backend_sched {
@@ -44,7 +45,7 @@ index 815e64574..0b0cff526 100644
      int debug;
  
      // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
-@@ -2270,6 +2287,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2295,6 +2312,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
  
      if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
          sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
@@ -52,7 +53,7 @@ index 815e64574..0b0cff526 100644
          return false;
      }
  
-@@ -2348,6 +2366,25 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2373,6 +2391,25 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -78,7 +79,7 @@ index 815e64574..0b0cff526 100644
  static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      struct ggml_backend_sched_split * splits = sched->splits;
-@@ -2369,6 +2406,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2394,6 +2431,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -88,7 +89,7 @@ index 815e64574..0b0cff526 100644
          // copy the input tensors to the split backend
          // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
          bool host_read_pending = false;
-@@ -2385,12 +2425,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2410,12 +2450,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
          ggml_backend_sched_prefetch_inputs(sched, split_id);
@@ -113,7 +114,7 @@ index 815e64574..0b0cff526 100644
  
          if (!sched->callback_eval) {
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-@@ -2431,6 +2483,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2456,6 +2508,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -132,7 +133,7 @@ index 815e64574..0b0cff526 100644
          // record the event of this split
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-@@ -2514,6 +2578,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2589,6 +2653,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
  
@@ -145,7 +146,7 @@ index 815e64574..0b0cff526 100644
      ggml_backend_sched_reset(sched);
  
      return sched;
-@@ -2523,6 +2593,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2598,6 +2668,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
      if (sched == NULL) {
          return;
      }
@@ -153,7 +154,7 @@ index 815e64574..0b0cff526 100644
      for (int b = 0; b < sched->n_backends; b++) {
          for (int c = 0; c < sched->n_copies; c++) {
              ggml_backend_event_free(sched->events[b][c]);
-@@ -2631,7 +2702,17 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2734,7 +2805,17 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  

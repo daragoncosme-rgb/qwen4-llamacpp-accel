@@ -1,5 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:31:00 +0100
 Subject: [PATCH] common : add the AMRF adaptive draft depth controller
 
@@ -27,7 +28,7 @@ Includes a simulation test (test-speculative-adaptive).
  create mode 100644 tests/test-speculative-adaptive.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3..8749fca24 100644
+index 592758d2..3a371175 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -111,6 +111,8 @@ add_library(${TARGET}
@@ -40,10 +41,10 @@ index c454f6bb3..8749fca24 100644
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9..1b1fbc0e1 100644
+index d2be50b6..bcaf3217 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4303,6 +4303,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4445,6 +4445,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.p_min = std::stof(value);
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
@@ -52,10 +53,10 @@ index bd8b7c4e9..1b1fbc0e1 100644
          {"--spec-draft-backend-sampling"},
          {"--no-spec-draft-backend-sampling"},
 diff --git a/common/common.h b/common/common.h
-index 6f13389fd..cac7487ce 100644
+index ab2613fb..31e5e52a 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -396,6 +396,8 @@ struct common_params_speculative_ngram_cache {
+@@ -400,6 +400,8 @@ struct common_params_speculative_ngram_cache {
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
  };
  
@@ -64,7 +65,7 @@ index 6f13389fd..cac7487ce 100644
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
  
-@@ -412,6 +414,8 @@ struct common_params_speculative {
+@@ -416,6 +418,8 @@ struct common_params_speculative {
  
      common_params_speculative_ngram_cache ngram_cache;
  
@@ -75,7 +76,7 @@ index 6f13389fd..cac7487ce 100644
      }
 diff --git a/common/speculative-adaptive.cpp b/common/speculative-adaptive.cpp
 new file mode 100644
-index 000000000..733ad1522
+index 00000000..733ad152
 --- /dev/null
 +++ b/common/speculative-adaptive.cpp
 @@ -0,0 +1,276 @@
@@ -357,7 +358,7 @@ index 000000000..733ad1522
 +}
 diff --git a/common/speculative-adaptive.h b/common/speculative-adaptive.h
 new file mode 100644
-index 000000000..ad942fae5
+index 00000000..ad942fae
 --- /dev/null
 +++ b/common/speculative-adaptive.h
 @@ -0,0 +1,94 @@
@@ -456,7 +457,7 @@ index 000000000..ad942fae5
 +struct common_params;
 +void common_speculative_adaptive_add_args(const std::function<void(common_arg)> & add_opt);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b87..f91c9c660 100644
+index 3c61e1c0..03b02214 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -318,6 +318,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -469,7 +470,7 @@ index 034a53b87..f91c9c660 100644
      peg-parser/simple-tokenize.cpp
 diff --git a/tests/test-speculative-adaptive.cpp b/tests/test-speculative-adaptive.cpp
 new file mode 100644
-index 000000000..4ad4538c2
+index 00000000..4ad4538c
 --- /dev/null
 +++ b/tests/test-speculative-adaptive.cpp
 @@ -0,0 +1,119 @@

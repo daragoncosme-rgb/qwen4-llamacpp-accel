@@ -1,8 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 21:19:07 +0100
-Subject: [PATCH] CUDA : stage the copies between GPUs without peer
- access through pinned host memory
+Subject: [PATCH] CUDA : stage the copies between GPUs without peer access
+ through pinned host memory
 
 Without P2P (e.g. two different consumer cards on Windows) cudaMemcpyPeerAsync is staged by the driver and blocks the host until the source GPU finishes its queued work. With a graph that alternates between the GPUs in every layer (--override-tensor) the host cannot queue ahead and both GPUs wait for it. The copy now goes device->host on the src stream and host->device on the dst stream through a pinned ring buffer ordered by events, so the host does not wait. GGML_CUDA_NO_STAGED_COPY=1 restores the peer copy.
 ---
@@ -10,10 +11,10 @@ Without P2P (e.g. two different consumer cards on Windows) cudaMemcpyPeerAsync i
  1 file changed, 120 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index eeb6d076f..262297dba 100644
+index 73e02980..43d15a75 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -89,6 +89,7 @@
+@@ -87,6 +87,7 @@
  #include <map>
  #include <memory>
  #include <mutex>
@@ -21,7 +22,7 @@ index eeb6d076f..262297dba 100644
  #include <cstdarg>
  #include <cstdio>
  #include <cstdlib>
-@@ -3038,6 +3039,121 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -2419,6 +2420,121 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
          data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
  }
  
@@ -143,7 +144,7 @@ index eeb6d076f..262297dba 100644
  static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
      ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
      ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
-@@ -3080,6 +3196,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -2461,6 +2577,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
          const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
          if (src_physical == dst_physical) {
              CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));

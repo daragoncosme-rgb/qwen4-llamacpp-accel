@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:30:00 +0100
-Subject: [PATCH] speculative : draft-mtp honours the per-call draft
- limit
+Subject: [PATCH] speculative : draft-mtp honours the per-call draft limit
 
 common_speculative_draft_params::n_max (remaining context / n_predict) was
 only applied by common_speculative_draft after draft-mtp returned, so the
@@ -13,10 +13,10 @@ already stops at this limit inside its loop; do the same in draft-mtp.
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 93513c95c..af124ebe4 100644
+index 478a4bcd..65db85c4 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2385,7 +2385,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2412,7 +2412,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  

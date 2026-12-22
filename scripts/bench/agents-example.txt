@@ -1,0 +1,5 @@
+# name | arguments added to --base | optional environment (fields are separated by ' | ', with spaces)
+# RTX 3060 12 GB + GTX 1650 4 GB, Qwen4-35B-A3B GSQ-RCO IQ2_S. The layer lists only fit this file: use moe-groups.py for others.
+gpu_split      | --device CUDA0,CUDA1,CUDA2 -ts 1,0 -ot "blk\.(0|1|2|3|4|5|6|7|8)\.ffn_.*_exps\.=CUDA1,blk\.(9|10|11|12|13|14|15|16|17|18|19|20|21)\.ffn_.*_exps\.=CUDA2"
+cache_0_21     | --device CUDA0 --load-mode none --moe-cache-mib 600 -ot "blk\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21)\.ffn_.*_exps\.=CPU"
+cache_grouped  | --device CUDA0 --load-mode none --moe-cache-mib 1400 -ot "blk\.(3|7|8|9|10|11|12|13|14|15|17|20|21|22|23|24|25|29|30|31|33|34|37|39)\.ffn_.*_exps\.=CPU" | GGML_CUDA_NO_BATCH_PIN=1

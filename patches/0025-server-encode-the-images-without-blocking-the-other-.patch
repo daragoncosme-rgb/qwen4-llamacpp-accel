@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:01:00 +0100
+Subject: [PATCH] server : encode the images without blocking the other slots
+
+The media encode ran inside update_slots(), so one image stopped the generation of every slot until it was encoded
+(22 s for a 1920x1080 image on a GTX 1650). It now runs on its own thread: the slot that owns the image is skipped
+until the result is ready and the other slots keep decoding. The encodes of several slots are serialized by the mutex
+of the mtmd context. When no other slot has work the loop sleeps on the encode instead of spinning.
+
+LLAMA_MTMD_ENCODE_SYNC=1 restores the old behaviour.
+
+Measured (RTX 3060 + mmproj on a GTX 1650, 2 text slots generating while a 1920x1080 image is processed), together with
+the next patch: 3.5 -> 69 tok/s for the two text slots; the image takes the same time (27 s). On its own it was not
+enough: see the next patch.
+---
+ tools/server/server-context.cpp | 79 +++++++++++++++++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 47d5beb0..d273f56e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -30,6 +30,7 @@
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
++#include <future>
+ #include <memory>
+ #include <filesystem>
+ #include <random>
+@@ -289,6 +290,17 @@ struct server_slot {
+     mtmd_context * mctx = nullptr;
+     mtmd::batch_ptr mbatch = nullptr;
+ 
++    // media encode running on its own thread, so that the other slots keep decoding (see start_mtmd_encode)
++    // while it is valid the encode owns mbatch and reads task->tokens: do not touch or free them
++    std::future<int> mtmd_encode;
++
++    void mtmd_encode_wait() {
++        if (mtmd_encode.valid()) {
++            mtmd_encode.wait();
++            mtmd_encode = {};
++        }
++    }
++
+     struct tts_ctx {
+         mtmd_helper::gen_audio ctx;
+         std::vector<float> h_state_prompt; // the first h_state after step_prompt done
+@@ -470,6 +482,9 @@ struct server_slot {
+     void reset() {
+         SLT_DBG(*this, "%s", "\n");
+ 
++        // a cancelled task must outlive its encode
++        mtmd_encode_wait();
++
+         spec_is_replay = false;
+ 
+         last_nl_pos    = 0;
+@@ -1254,6 +1269,9 @@ private:
+     }
+ 
+     void destroy() {
++        for (auto & slot : slots) {
++            slot.mtmd_encode_wait();
++        }
+         flush_prompt_cache();
+ 
+         spec.reset();
+@@ -3926,6 +3944,10 @@ private:
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+         }
+ 
++        if (batch.size() == 0) {
++            wait_mtmd_encode();
++        }
++
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+@@ -4747,6 +4769,19 @@ private:
+                             break;
+                         }
+ 
++                        // encode without blocking the other slots, this slot is skipped until the result is ready
++                        if (mtmd_encode_async) {
++                            const int res = poll_mtmd_encode(slot, cur_token_idx);
++                            if (res > 0) {
++                                return;
++                            }
++                            if (res < 0) {
++                                send_error(slot, "failed to encode mtmd chunk", ERROR_TYPE_SERVER);
++                                slot.release();
++                                return;
++                            }
++                        }
++
+                         // process the mtmd chunk
+                         // note: it submits its own decode, potentially be async
+                         //       so the timing is queued and flushed on the next sync
+@@ -4928,6 +4963,50 @@ private:
+         }
+     }
+ 
++    // LLAMA_MTMD_ENCODE_SYNC=1 restores the encode that blocks all the slots
++    const bool mtmd_encode_async = []() {
++        const char * env = getenv("LLAMA_MTMD_ENCODE_SYNC");
++        return !env || atoi(env) == 0;
++    }();
++
++    // returns 0 = the chunk at idx is encoded ; 1 = still encoding, skip the slot ; -1 = error
++    int poll_mtmd_encode(server_slot & slot, size_t idx) {
++        if (slot.mtmd_encode.valid()) {
++            if (slot.mtmd_encode.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
++                return 1;
++            }
++            if (slot.mtmd_encode.get() != 0) {
++                slot.mbatch.reset();
++                return -1;
++            }
++        }
++
++        const auto & chunk = slot.task->tokens.find_chunk(idx);
++        if (slot.mbatch && mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get())) {
++            return 0;
++        }
++
++        // the encodes of several slots are serialized by the mutex of the mtmd context
++        server_slot * pslot = &slot;
++        slot.mtmd_encode = std::async(std::launch::async, [pslot, idx]() {
++            return encode_mtmd_chunk(*pslot, pslot->mbatch, idx);
++        });
++
++        return 1;
++    }
++
++    // no slot has work until an encode finishes: sleep instead of spinning on update_slots()
++    void wait_mtmd_encode() {
++        for (auto & slot : slots) {
++            if (slot.mtmd_encode.valid()) {
++                queue_tasks.yield_to_queue([&]() {
++                    slot.mtmd_encode.wait_for(std::chrono::milliseconds(20));
++                });
++                return;
++            }
++        }
++    }
++
+     // see https://github.com/ggml-org/llama.cpp/pull/29969
+     // TODO @ngxson : maybe remove this once we use "mixed" batch everywhere
+     bool use_mixed_batch() const {

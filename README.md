@@ -7,14 +7,15 @@ on real chat requests, not synthetic prompts.
 
 This repository contains:
 
-* **12 patches for llama.cpp** (base tag `b13190`) that speed up MTP speculative decoding, remove host waits when
-  two GPUs alternate layer by layer, and add profiling and weight-prefetch tools — output text unchanged
-  ([docs/PATCHES.md](docs/PATCHES.md));
+* **17 patches for llama.cpp** (base: master of 22 December 2026, `feee865c`) that speed up MTP speculative decoding, remove
+  host waits when two GPUs alternate layer by layer, keep the server generating while it encodes images, and add profiling and
+  weight-prefetch tools ([docs/PATCHES.md](docs/PATCHES.md));
 * **scripts** to fetch llama.cpp, apply the patches and build it for **CUDA**, **Vulkan** or **CUDA + Vulkan** on
   Windows and Linux ([scripts/](scripts));
 * **the tuning guide**: every setting we changed, why it matters and what it gave, with the measurements
   ([docs/TUNING.md](docs/TUNING.md));
-* a **benchmark script** that measures real chat speed for a list of variants ([scripts/bench](scripts/bench)).
+* **benchmark scripts** for one chat and for several agents at once, and a tool that chooses which MoE layers to keep in RAM
+  ([scripts/bench](scripts/bench)).
 
 > Made by **Claude** (Anthropic's AI), directed by **David Aragón Cosme**, who owned the hardware, chose the goals
 > and tested everything on his machine. The work was done live on his PC over a few days in December 2026.
@@ -33,15 +34,33 @@ Context 38,928 tokens, KV cache q8_0.
 | RTX 3060 alone, `-ncmoe 6`, no MTP | CUDA | 51.8 | 1081 | 51.3 |
 | **RTX 3060 + MTP head on a GTX 1650**, `-ncmoe 7`, n-max 2 | **CUDA** | **59.4** | **984** | **62.2** |
 
+### Update (22 December 2026): four agents at once, 230K context, image projector loaded
+
+Same PC plus a GTX 1650 and a GTX 1050 Ti; agents writing code; prompt processing included in the total.
+
+| Setup | per agent tok/s | total tok/s |
+|---|---|---|
+| Experts split over the three GPUs, MTP 3 (previous profile) | 14.3 | 44.2 |
+| First 22 layers in RAM + MoE cache | 19.4 | 63.0 |
+| **24 layers chosen by their quant types + MoE cache, no MTP** | **27.8** | **82.9** |
+
+* **Choose the cached layers by quant type.** Quants that mix types per layer split llama.cpp's MoE cache in small groups, and the
+  layers of a group that is too small are silently computed on the CPU. [`moe-groups.py`](scripts/bench/moe-groups.py) finds the right ones
+  ([why](docs/TUNING.md#9-the-moe-cache-with-a-mixed-quant-choose-the-layers-by-their-types)).
+* **One agent:** 71.5 tok/s on code with 230K of context and MTP 2 (65.6 before, with 62K).
+* **Images no longer stop the other agents** (patches 0025–0026): 3.5 → 69 tok/s for the others while a 1080p image is encoded.
+* Measured on llama.cpp b13583 and on `726e6340` + patches 0025–0029. The current base with all 17 patches runs
+  at the same speed: 79.8–82.5 total with four agents, 71.4 with one
+  ([comparison](docs/TUNING.md#the-current-base-of-this-repository)).
+
 ### Update (16–18 December 2026)
 
 * **Patches 0022–0024** (no host waits between two GPUs that alternate in every layer): **64.0 → 65.7 tok/s**
   (second run 65.4) on our current two-GPU setup (some expert layers on the GTX 1650 with `--override-tensor`,
-  MTP n-max 2). The same patches on the newer llama.cpp b13388 gave 62.7 tok/s, so we stay on b13190.
-* **Code generation**: while the model writes source code we see **~200 tok/s** live with the same setup. MTP drafts
-  2 tokens and nearly all of them are accepted on code, so each step yields ~3 tokens (3 × ~65). We **forecast
-  ~250 tok/s** for code with `--spec-draft-n-max 3`/`4` — not measured yet; for normal chat n-max 2 stays the
-  best. Details in [docs/TUNING.md](docs/TUNING.md#8-code-generation-mtp-nearly-triples-the-speed).
+  MTP n-max 2). The same patches on the newer llama.cpp b13388 gave 62.7 tok/s.
+* **Code generation**: we saw ~200 tok/s on the live counter while the model wrote very repetitive code. A repeatable benchmark gives
+  65–72 tok/s for one agent, and the ~250 tok/s we had forecast with longer drafts was not confirmed
+  ([details](docs/TUNING.md#8-code-generation-and-mtp)).
 
 The step-by-step story (and why each change works) is in [docs/TUNING.md](docs/TUNING.md).
 
@@ -55,7 +74,7 @@ the **CUDA Toolkit 12.x/13.x** (NVIDIA) and/or the **LunarG Vulkan SDK** (any GP
 ```powershell
 git clone https://github.com/daragoncosme-rgb/qwen4-llamacpp-accel.git
 cd qwen4-llamacpp-accel
-.\scripts\windows\prepare.ps1                              # clones llama.cpp b13190 and applies the patches
+.\scripts\windows\prepare.ps1                              # clones llama.cpp and applies the patches
 .\scripts\windows\build.ps1 -Backend cuda -CudaArch "86"   # RTX 30xx; use "75;86" to add GTX 16xx / RTX 20xx
 ```
 
@@ -106,10 +125,13 @@ respect the model's license.
 | `--prefetch-weights`, `--prefetch-weights-min-batch N` | experimental: upload the next split's RAM weights while computing |
 | `GGML_SCHED_SYNC=1` | turns off 0022 (scheduler events without pipeline parallelism) |
 | `GGML_CUDA_NO_STAGED_COPY=1` | turns off 0024 (staged GPU↔GPU copies without P2P) |
+| `GGML_CUDA_NO_BATCH_PIN=1` | 0026: saves prompts without pinning memory; set it when the image projector is on a second NVIDIA card |
+| `LLAMA_MTMD_ENCODE_SYNC=1` | turns off 0025 (images encoded without blocking the other requests) |
+| `LLAMA_SAMPLER_NO_PREFILTER=1`, `LLAMA_SAMPLING_ALL_CHAINS=1`, `LLAMA_SAMPLING_NO_BATCH_TOP_K=1` | turn off 0027, 0028 and 0029 (cheaper sampling) |
 
-Details in [docs/PATCHES.md](docs/PATCHES.md). Without these options the patched build behaves like upstream b13190,
-except for 0022–0024, which only change how the work is queued (same output; each can be turned off with its
-environment variable).
+Details in [docs/PATCHES.md](docs/PATCHES.md). Without these options the patched build behaves like upstream,
+except for 0001, 0022–0025 and 0027–0029, which are on by default; they change how the work is done, not the computation of the
+model.
 
 ## Known issues
 
@@ -118,7 +140,7 @@ environment variable).
   objects and the older card then fails with `no kernel image is available for execution on the device`.
 * **Do not split the layers of the model across GPUs for speed** — it is much slower than keeping the model on the
   fast card with a few expert layers in RAM (see [docs/TUNING.md](docs/TUNING.md)).
-* Patch 0021 (`--prefetch-weights`) was rebased onto b13190's new scheduler API and is not yet re-validated on
+* Patch 0021 (`--prefetch-weights`) was rebased twice since it was written and has not been re-validated on
   real GPUs: treat it as experimental.
 * Windows + CUDA Toolkit install can leave two NVIDIA driver versions on a two-GPU system (device error code 31) —
   see "Pitfalls" in [docs/TUNING.md](docs/TUNING.md) for the fix.
@@ -132,6 +154,13 @@ environment variable).
 
 Each line of the variants file is `name | changed arguments`; results go to `results.jsonl`. Already measured
 variants are skipped, so you can add lines and re-run.
+
+For several agents at once (Python 3, no packages needed):
+
+```
+python scripts/bench/run-agents.py --exe bin-cuda/llama-server.exe --source some-source-file.cs --agents 4 \
+  --base "-m qwen4.gguf -ngl 99 -c 230000 -fa on -ctk q8_0 -ctv q8_0" --variants scripts/bench/agents-example.txt
+```
 
 ## Credits and license
 

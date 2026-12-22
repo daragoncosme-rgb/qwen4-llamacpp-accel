@@ -1,12 +1,12 @@
-# Clones llama.cpp (if needed), checks out the base tag and applies the patch series as commits.
+# Clones llama.cpp (if needed), checks out the base commit and applies the patch series as commits.
 # With the same base and the same patches the final commit hash is identical on every machine
 # (fixed author/committer identity and dates).
 #
-#   .\scripts\windows\prepare.ps1                         # llama.cpp next to this repository, tag from patches\series
-#   .\scripts\windows\prepare.ps1 -LlamaDir D:\src\llama.cpp -Tag b13190
+#   .\scripts\windows\prepare.ps1                         # llama.cpp next to this repository, base of patches\series
+#   .\scripts\windows\prepare.ps1 -LlamaDir D:\src\llama.cpp -Base b13605
 param(
     [string]$LlamaDir = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'llama.cpp'),
-    [string]$Tag = 'b13190',
+    [string]$Base = 'feee865ca632e12074ea7bf8b40f4ea4b4de5499',   # a commit or a tag
     [string]$Branch = 'qwen4-accel'
 )
 $ErrorActionPreference = 'Stop'
@@ -23,9 +23,9 @@ if (-not (Test-Path (Join-Path $LlamaDir '.git'))) {
 }
 if ((G status --porcelain --untracked-files=no) -ne $null) { throw "llama.cpp has uncommitted changes in $LlamaDir; commit or stash them first" }
 
-Write-Host "Fetching tag $Tag ..." -ForegroundColor Cyan
-G fetch --no-tags origin "+refs/tags/${Tag}:refs/tags/${Tag}" | Out-Null
-G checkout -q -f -B $Branch "$Tag^{commit}" | Out-Null
+Write-Host "Fetching $Base ..." -ForegroundColor Cyan
+G fetch --no-tags origin $Base | Out-Null
+G checkout -q -f -B $Branch 'FETCH_HEAD^{commit}' | Out-Null
 
 $env:GIT_AUTHOR_NAME = 'qwen4-accel'; $env:GIT_AUTHOR_EMAIL = 'qwen4-accel@localhost'
 $env:GIT_COMMITTER_NAME = 'qwen4-accel'; $env:GIT_COMMITTER_EMAIL = 'qwen4-accel@localhost'
@@ -38,4 +38,4 @@ foreach ($p in $series) {
     G am --3way --committer-date-is-author-date (Join-Path $patchDir $p) | Out-Null
 }
 $tip = (G rev-parse --short=12 HEAD)
-Write-Host "Ready: $LlamaDir on branch $Branch = $Tag + $($series.Count) patches (HEAD $tip)" -ForegroundColor Green
+Write-Host "Ready: $LlamaDir on branch $Branch = $Base + $($series.Count) patches (HEAD $tip)" -ForegroundColor Green

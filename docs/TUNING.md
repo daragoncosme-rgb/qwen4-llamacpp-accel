@@ -1,4 +1,4 @@
-# How we got from 7.8 to 60+ tokens/s (≈200 on code) — and why each step works
+# How we got from 7.8 to 60+ tokens/s, and to four agents at once — and why each step works
 
 Everything below was measured on a real desktop, one change at a time, with
 [`scripts/bench/run-variants.ps1`](../scripts/bench/run-variants.ps1):
@@ -130,9 +130,10 @@ those layers, and upstream made the CPU wait at every crossing:
 | llama.cpp b13388 + the same patches | 62.7 |
 
 A small gain (+2.7 %), but free: the GPUs no longer wait for the CPU between layers. Newer upstream (b13388) was
-slower here, so the base stays b13190.
+slower here, so the base stayed b13190 until 22 December. (It turned out later that experts computed on the CPU hide or
+exaggerate the differences between engines: see section 9.)
 
-## 8. Code generation: MTP nearly triples the speed
+## 8. Code generation and MTP
 
 With `--spec-type draft-mtp --spec-draft-n-max 2` every step verifies the normal token plus up to 2 drafted
 ones. On chat text the drafts are often wrong (~40–45 % per position, section 3), but **source code is very
@@ -147,12 +148,159 @@ step yields ~3 tokens:
 The ~200 tok/s was read from the live speed shown during generation, not from a benchmark run, so it depends on
 the code being written.
 
-**Forecast (not measured yet):** a longer draft for code. With `--spec-draft-n-max 4` a step can yield up to
-5 tokens; with ~85 % acceptance per position on code the expected yield is ~3.7 tokens per step
-(1 + 0.85 + 0.85² + 0.85³ + 0.85⁴), and each step costs a little more (longer verification batch). We estimate
-**~250 tok/s on code** with n-max 3–4, keeping AMRF (`--spec-draft-adaptive`) on so the depth falls back to 1–2 on
-chat text, where section 3 showed that n-max 3 is slower. To be confirmed with
-[`run-variants.ps1`](../scripts/bench/run-variants.ps1) and a code-writing prompt.
+**Correction (22 December 2026).** An earlier version of this page forecast ~250 tok/s on code with `--spec-draft-n-max 3`/`4`.
+**The benchmark does not support it.** With a repeatable code-writing test (`run-agents.py`, real source files, answers that
+rewrite them) one agent gets **65–72 tok/s**, and with several agents every extra draft token makes it slower (section 11).
+The ~200 tok/s above was a reading of the live counter on very repetitive code; we have not reproduced it.
+
+---
+
+# Part 2 — several agents at once, 230K context, images (22 December 2026)
+
+Goal: four coding agents working at the same time on one PC, with a 230,000-token context shared by the slots and the
+image projector (mmproj) loaded. Same RTX 3060 12 GB, with a GTX 1650 4 GB (PCIe 3.0 x4) and a GTX 1050 Ti 4 GB (PCIe 3.0 x2).
+
+How it was measured: [`run-agents.py`](../scripts/bench/run-agents.py) is the cleaned-up version of the script we used. N clients
+at once, three turns each, a context that grows with source code, greedy sampling. "Per agent" is the median speed of the
+answers; "total" is all the generated tokens divided by the wall time, prompt processing included. Unless a table says otherwise the
+engine is llama.cpp b13583 or `726e6340` (both of December 2026), and most rows are **a single run**: differences of 2–3 % mean nothing.
+
+Common arguments: `-ngl 99 -c 230000 -t 6 -tb 12 -fit off --load-mode none -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --backend-sampling`.
+
+## 9. The MoE cache with a mixed quant: choose the layers by their types
+
+With `--moe-cache-mib N` llama.cpp keeps the experts of some layers in system RAM and a cache of the ones in use on the GPU. The usual
+way to choose those layers is "the first N". With a quant that **mixes types per layer** (ours is a GSQ-RCO IQ2_S; "dynamic" quants do
+the same) that is a trap:
+
+* the cache has one group of slots **per layout**: only layers whose expert tensors have the same types and sizes share slots;
+* a group is only used when `slots >= parallel * (1 + draft depth) * experts per token`. For 4 agents that is 32 slots without MTP
+  and 96 with 2 draft tokens;
+* when a group is too small, its layers are not cached at all: **their experts are computed on the CPU**, without any warning.
+
+Layers 0–21 of our file have 13 different layouts, and many groups got only 29 slots. The CPU computed experts for 27 s of a
+115 s run (38 s of 128 s with MTP). Choosing layers that share a layout cut that to 0.15 s.
+
+| 4 agents writing code, 230K context, mmproj loaded | per agent tok/s | total tok/s |
+|---|---|---|
+| Experts split over the three GPUs + MTP 3 (our previous daily profile) | 14.3 | 44.2 |
+| Layers 0–21 in RAM, cache 600 MiB | 19.4 / 19.7 | 63.0 / 62.6 |
+| 21 layers of the same layouts, cache 500 MiB | 24.0 / 23.7 | 74.7 / 73.7 |
+| **24 layers of the 5 largest groups, cache 1400 MiB** | **27.8** | **82.9** |
+| 30 layers, cache 2950 MiB | 27.6 | 80.9 |
+| all the layers, cache 5200 MiB | 27.6 | 78.8 |
+
+**+88 % total speed** over the starting profile, on the same hardware. With mixed text and code the gain is similar: 28.9–29.8 → 52.6 total.
+
+[`moe-groups.py`](../scripts/bench/moe-groups.py) reads the header of a GGUF, lists the groups, tells which layers would end up on the
+CPU and prints the `--override-tensor` argument:
+
+```
+python scripts/bench/moe-groups.py model-00001-of-00002.gguf --parallel 4 --cache-mib 600 --layers 0-21   # check a choice
+python scripts/bench/moe-groups.py model-00001-of-00002.gguf --parallel 4 --cache-mib 1400 --groups 5     # propose one
+```
+
+The slot counts are an estimate that ignores alignment (it was right to within a slot or so against the server log).
+**The layer list depends on the file**: do not copy ours to another quant.
+
+The winning setup pins 5.7 GiB of system RAM (`--load-mode none`) and leaves ~0.5 GB free on the 3060.
+
+## 10. Slow cards should not compute experts
+
+Every token waits for every layer, so a layer on a slow card delays all the agents. Filling the memory of the second and third card
+looked reasonable and was always slower than the cache:
+
+| 4 agents, mixed text and code | per agent tok/s | total tok/s |
+|---|---|---|
+| Experts split over the three GPUs | 11.8–12.0 | 28.9–29.8 |
+| 13 layers on the GTX 1650 (full) + MTP | 10.2 | 26.6 |
+| 9 layers on the GTX 1650, the rest cached on the 3060 | 16.1–16.2 | 38.8–39.3 |
+| Layers 0–21 in RAM, cached on the 3060 | 16.1 | 46.0 |
+| `--moe-cache-fit` (automatic choice) | 14.0 | 31.0 |
+| **24 grouped layers in RAM, cached on the 3060** | **20.9** | **52.6** |
+
+What the small cards are good for: the image projector and, with a single agent, the MTP head.
+
+## 11. MTP: on for one agent, off for four
+
+A draft token multiplies the rows of each step (and the slots that the cache needs). With one agent the GPU has room for them; with four
+it is already busy.
+
+| 24 grouped layers, cache 1400 MiB, 4 agents, code | per agent tok/s | total tok/s |
+|---|---|---|
+| **no MTP** | **27.8** | **82.9** |
+| MTP, 1 draft token | 21.5 | 66.1 |
+| MTP, 2 | 17.9 | 57.8 |
+| MTP, 3 | 16.3 | 51.7 |
+
+| 1 agent, code | tok/s |
+|---|---|
+| Previous daily profile: GPU split, MTP, only 62K of context | 65.6 |
+| 21 grouped layers, 230K: no MTP / MTP 1 / MTP 2 | 61.0 / 66.0 / 61.9 |
+| **24 grouped layers, 230K, MTP 2 on the GTX 1650** | **69.0** (b13583), **71.5** (`726e6340` + patches 0025–0029) |
+
+When the MTP head is inside the model file, `--device-draft` is **ignored**: the head stays where the target model puts it. To run it on
+another card, pass a separate GGUF of the head with `-md` and send the built-in block to RAM (`blk\.40\..*=CPU` for this model).
+
+Other draft models we tried with one agent: a DFlash draft for Qwen4 gave 42.4 tok/s with 3 tokens and ~36 with 5 (with four
+agents 9.1–9.9 per agent), and a DFlash draft made for Qwen3.6 had 0 % acceptance on Qwen4. `--spec-default` (n-gram drafts) on top of
+MTP 2 raised the total of four agents from 52.9 to 66.7 on code full of repetitions, still below no drafts at all (74.7 there).
+
+## 12. Images without stopping the other agents (patches 0025 and 0026)
+
+The server encoded images inside its main loop. A 1920x1080 image takes ~22 s on a GTX 1650, and during that time **no agent got a token**.
+
+| Two agents generating while a third request sends a 1920x1080 image | tok/s of the other two |
+|---|---|
+| upstream | 3.5 |
+| patches 0025 + 0026 (`GGML_CUDA_NO_BATCH_PIN=1`) | 69.2–69.7 |
+| the same with the setup of section 9 | 82.2 |
+
+With a 3840x2160 image: 87.2; with three images: 86.5. The image itself is not faster (26.5–29.5 s from request to answer). 0025 alone was not
+enough: saving a prompt to the prompt cache pinned host memory, which waits for all the GPUs, the one busy with the image included.
+
+Where to run the projector (one 1920x1080 image): CPU 54.8 s, GTX 1650 27.1 s, GTX 1050 Ti 21.7 s. If small text in the image does not matter,
+`--image-max-tokens 1024` cut the GTX 1650 to 11.1 s.
+
+## 13. The two profiles
+
+Engine: this repository. Environment: `GGML_CUDA_NO_BATCH_PIN=1`. The layer list is for our IQ2_S file only.
+
+**Four agents:**
+
+```
+llama-server -m Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --mmproj mmproj.gguf -np 4 -c 230000 -ngl 99 -t 6 -tb 12 -fit off
+  --load-mode none -fa auto -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --poll 90 --lazy-mode on --backend-sampling
+  --device CUDA0,CUDA1,CUDA2 -ts 1,0 --mmproj-device CUDA1 --moe-cache-mib 1400
+  --override-tensor "blk\.(3|7|8|9|10|11|12|13|14|15|17|20|21|22|23|24|25|29|30|31|33|34|37|39)\.ffn_.*_exps\.=CPU"
+```
+
+**One agent** — the same with `-np 1 --mmproj-device CUDA2`, `,blk\.40\..*=CPU` added to `--override-tensor`, and:
+
+```
+  -md mtp-Qwen4-35B-A3B-Q4_0.gguf -ngld 99 --device-draft CUDA1 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1
+  -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 256
+```
+
+### The current base of this repository
+
+The series in [`patches/`](../patches) is now on llama.cpp master of 22 December 2026 (`feee865c`). The same profiles with that engine and
+all 17 patches (CUDA 12.9, Windows), alternated with the engine of the previous tables while a download was running on the PC:
+
+| Engine | 4 agents, total tok/s | 1 agent, tok/s | other two agents during a 1920x1080 image |
+|---|---|---|---|
+| **`feee865c` + 17 patches** | 79.8, 82.5, 82.0 | 71.4 | 82.8 |
+| `726e6340` + patches 0025–0029 | 82.9, 78.9, 82.3 | 71.5 | 82.2 |
+
+The same speed: the spread between runs of one engine is larger than the difference between them. The published `run-agents.py`, whose
+prompts are in English, gives 78.6 total for four agents and 73.1 (1080p) and 78.4 (4K) with `--images` on the new base.
+
+The new base also builds on Linux for CPU and Vulkan, and the AMRF unit tests pass; its Vulkan speed was not measured.
+
+### Not tested
+
+* Prompts longer than ~6,000 tokens per agent: the speed with the 230K context nearly full is unknown.
+* Hours of continuous use; images with the one-agent profile; AMD or Intel cards with the MoE cache.
 
 ## Pitfalls we hit (and how to fix them)
 

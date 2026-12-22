@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:44:13 +0100
-Subject: [PATCH] common : do not add samplers that their parameters
- disable
+Subject: [PATCH] common : do not add samplers that their parameters disable
 
 An inactive DRY, XTC, typical or top-n-sigma sampler does nothing but, having no backend implementation, it ended the part of the chain that runs on the backend (--backend-sampling), so top-k, top-p, min-p and temperature stayed on the CPU.
 ---
@@ -10,7 +10,7 @@ An inactive DRY, XTC, typical or top-n-sigma sampler does nothing but, having no
  1 file changed, 18 insertions(+)
 
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984..40b5abce5 100644
+index 078bfd98..40b5abce 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -353,7 +353,25 @@ struct common_sampler * common_sampler_init(

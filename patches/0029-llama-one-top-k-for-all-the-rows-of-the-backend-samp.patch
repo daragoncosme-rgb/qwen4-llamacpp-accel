@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:05:00 +0100
+Subject: [PATCH] llama : one top-k for all the rows of the backend samplers
+
+The backend samplers launched one top-k per output row. The rows that share the same k now use a single batched top-k.
+Same result except for the choice between exactly equal logits.
+
+LLAMA_SAMPLING_NO_BATCH_TOP_K=1 restores the old behaviour. No clear end-to-end gain on the test PC.
+---
+ src/llama-graph.cpp   | 32 +++++++++++++++++++++++++++++++-
+ src/llama-sampler.cpp | 26 ++++++++++++++++++++++++++
+ src/llama-sampler.h   | 10 ++++++++++
+ 3 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index bbb0ae9b..0c37870d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5035,6 +5035,30 @@ void llm_graph_context::build_sampling() const {
+         }
+     }
+ 
++    // if all the chains start with the same top-k, run it once for all the rows: on CUDA the top-k of a large vocabulary is
++    // about 10 kernel launches, whatever the number of rows
++    // LLAMA_SAMPLING_NO_BATCH_TOP_K=1 keeps one top-k per chain
++    static const bool no_batch_top_k = [] {
++        const char * env = getenv("LLAMA_SAMPLING_NO_BATCH_TOP_K");
++        return env != nullptr && atoi(env) != 0;
++    }();
++
++    int32_t top_k = no_batch_top_k ? 0 : llama_sampler_backend_first_top_k(samplers.begin()->second);
++    for (const auto & entry : samplers) {
++        if (llama_sampler_backend_first_top_k(entry.second) != top_k) {
++            top_k = 0;
++        }
++    }
++
++    ggml_tensor * top_k_ids  = nullptr; // I32 [top_k, n_rows + 1]
++    ggml_tensor * top_k_rows = nullptr; // F32 [1, top_k, n_rows + 1]
++    if (top_k > 0) {
++        top_k_ids  = ggml_top_k(ctx0, logits_t, top_k);
++        top_k_rows = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits_t, 1, logits_t->ne[0], logits_t->ne[1]), top_k_ids);
++        ggml_set_name(top_k_ids,  "top_k_batch");
++        ggml_set_name(top_k_rows, "top_k_batch_rows");
++    }
++
+     static const std::vector<uint32_t> no_rows;
+ 
+     // n_outputs_max_per_seq follows the longest draft of any speculative type (e.g. 64 + 1 with ngram-mod), but almost every
+@@ -5079,7 +5103,13 @@ void llm_graph_context::build_sampling() const {
+             };
+ 
+             assert(sampler->iface->backend_apply);
+-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
++            if (top_k > 0) {
++                data.logits     = ggml_view_1d(ctx0, top_k_rows, top_k, row * top_k_rows->nb[2]);
++                data.candidates = ggml_view_1d(ctx0, top_k_ids,  top_k, row * top_k_ids->nb[1]);
++                llama_sampler_backend_apply_rest(sampler, ctx0, gf, &data);
++            } else {
++                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
++            }
+ 
+             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
+             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a..0aca0e67 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -1539,6 +1539,32 @@ struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
+     );
+ }
+ 
++int32_t llama_sampler_backend_first_top_k(const llama_sampler * sampler) {
++    if (sampler->iface != &llama_sampler_chain_i) {
++        return 0;
++    }
++    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
++    if (chain->samplers.empty() || !chain->samplers[0].is_backend || chain->samplers[0].ptr->iface != &llama_sampler_top_k_i) {
++        return 0;
++    }
++    return ((const llama_sampler_top_k *) chain->samplers[0].ptr->ctx)->k;
++}
++
++void llama_sampler_backend_apply_rest(
++        llama_sampler      * sampler,
++        ggml_context       * ctx,
++        ggml_cgraph        * gf,
++        llama_sampler_data * data) {
++    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
++    auto * chain = (llama_sampler_chain *) sampler->ctx;
++    for (size_t i = 1; i < chain->samplers.size() && chain->samplers[i].is_backend; ++i) {
++        auto * smpl = chain->samplers[i].ptr;
++        if (smpl->iface->backend_apply) {
++            smpl->iface->backend_apply(smpl, ctx, gf, data);
++        }
++    }
++}
++
+ // top-p
+ 
+ struct llama_sampler_top_p : public llama_sampler_backend {
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db2982..1481827f 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -38,6 +38,16 @@ struct llama_sampler_chain {
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
+ 
++// k if the first sampler that the chain runs on the backend is a top-k, else 0
++int32_t llama_sampler_backend_first_top_k(const llama_sampler * sampler);
++
++// .backend_apply() of a chain without its first sampler, whose output is in data already
++void llama_sampler_backend_apply_rest(
++        llama_sampler      * sampler,
++        ggml_context       * ctx,
++        ggml_cgraph        * gf,
++        llama_sampler_data * data);
++
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
+         float   dry_base,

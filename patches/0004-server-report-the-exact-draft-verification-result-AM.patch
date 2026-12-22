@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Claude (Anthropic AI), directed by David Aragon Cosme <daragoncosme-rgb@users.noreply.github.com>
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:33:00 +0100
-Subject: [PATCH] server : report the exact draft verification result
- (AMRF)
+Subject: [PATCH] server : report the exact draft verification result (AMRF)
 
 Call common_speculative_feedback once per verified draft, with the number
 of proposed and accepted draft tokens. The re-evaluation of a draft restored
@@ -13,10 +13,10 @@ token sampled at the rejection and would bias the statistics.
  1 file changed, 7 insertions(+)
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 906cc3e05..f3e0d9052 100644
+index 3e250b39..47d5beb0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4968,6 +4968,9 @@ private:
+@@ -5389,6 +5389,9 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -26,7 +26,7 @@ index 906cc3e05..f3e0d9052 100644
                          // partial acceptance is not supported by the context -> truncate the draft and restore the state
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
-@@ -4995,6 +4998,10 @@ private:
+@@ -5416,6 +5419,10 @@ private:
                      SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                  }
  

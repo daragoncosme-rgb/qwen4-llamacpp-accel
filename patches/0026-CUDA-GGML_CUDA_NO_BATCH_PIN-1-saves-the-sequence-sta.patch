@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:02:00 +0100
+Subject: [PATCH] CUDA : GGML_CUDA_NO_BATCH_PIN=1 saves the sequence states
+ without pinning the host memory
+
+ggml_cuda_copy_tensor_n() registers the host span with cudaHostRegister before the copy. The registration is for all
+the devices, so it waits for the work queued on every one of them: with an image encode running on a second GPU, saving
+the prompt of another slot to the prompt cache took 22217 ms instead of about 15 ms and the server stopped.
+
+With GGML_CUDA_NO_BATCH_PIN=1 the copy goes through the staging of the driver, which only waits for the source device.
+Off by default.
+---
+ ggml/src/ggml-cuda/batch-copy.cu | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 1ed7c0e6..63d5fd36 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <climits>
++#include <cstdlib>
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ struct ggml_cuda_batch_copy_descriptor {
+@@ -146,6 +147,16 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+         return false;
+     }
++    // cudaHostRegister maps the span on all the devices, so it waits for the work queued on every one of them: with an
++    // image encode of several seconds on another GPU, saving the state of a slot stops the whole server.
++    // GGML_CUDA_NO_BATCH_PIN=1 copies through the staging of the driver instead, which only waits for this device
++    static const bool no_pin = [] {
++        const char * env = getenv("GGML_CUDA_NO_BATCH_PIN");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    if (no_pin) {
++        return false;
++    }
+     // Register and map the CPU span for direct kernel access.
+     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
+     if (!mapping.host) {

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude (Anthropic AI), directed by David Aragon Cosme"
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:04:00 +0100
+Subject: [PATCH] llama : build only the sampling chains that the ubatch can
+ use
+
+With --backend-sampling the graph had one sampling chain per possible output of each sequence (65 per slot when a long
+ngram draft is allowed), most of them inactive. Build only as many chains as the ubatch has rows. This makes graph
+rebuilds cheaper (2-3 ms measured on a Linux CPU); graphs that are reused are not affected.
+
+LLAMA_SAMPLING_ALL_CHAINS=1 restores the old behaviour. No clear end-to-end gain on the test PC.
+---
+ src/llama-graph.cpp | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c416c2e2..bbb0ae9b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -21,6 +21,7 @@
+ #include <cmath>
+ #include <algorithm>
+ #include <array>
++#include <cstdlib>
+ #include <cstring>
+ #include <numeric>
+ #include <random>
+@@ -5036,13 +5037,33 @@ void llm_graph_context::build_sampling() const {
+ 
+     static const std::vector<uint32_t> no_rows;
+ 
+-    // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
++    // n_outputs_max_per_seq follows the longest draft of any speculative type (e.g. 64 + 1 with ngram-mod), but almost every
++    // ubatch outputs at most the n_rs_seq + 1 rows of a model-based draft: build only those chains then
++    // the graph has two topologies, a prompt and a decode with short drafts share the small one
++    // LLAMA_SAMPLING_ALL_CHAINS=1 always builds all the chains
++    static const bool all_chains = [] {
++        const char * env = getenv("LLAMA_SAMPLING_ALL_CHAINS");
++        return env != nullptr && atoi(env) != 0;
++    }();
++
++    uint32_t n_chains = cparams.n_outputs_max_per_seq;
++    if (!all_chains && cparams.n_rs_seq > 0) {
++        size_t n_rows_max = 0;
++        for (const auto & entry : sampling_rows) {
++            n_rows_max = std::max(n_rows_max, entry.second.size());
++        }
++        if (n_rows_max <= cparams.n_rs_seq + 1) {
++            n_chains = std::min(n_chains, cparams.n_rs_seq + 1);
++        }
++    }
++
++    // every sampler builds n_chains chains, like the reserve, so the graph keeps its topology
+     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+     for (const auto & [seq_id, sampler] : samplers) {
+         const auto it = sampling_rows.find(seq_id);
+         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+ 
+-        for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
++        for (uint32_t i = 0; i < n_chains; ++i) {
+             const bool     active = i < rows.size();
+             const uint32_t row    = active ? rows[i] : 0;
+             const int      i_out  = active ? 1       : 0;

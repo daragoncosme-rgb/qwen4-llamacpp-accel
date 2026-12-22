@@ -1,5 +1,6 @@
 # Order in which the patches are applied (one per line, '#' = comment).
-# Base: llama.cpp tag b13190 (commit e43fe3ba5c48839c749b328a44ea35cd85ce93df)
+# Base: llama.cpp master of 22 December 2026, commit feee865ca632e12074ea7bf8b40f4ea4b4de5499
+# (the series for b13190 is in the history of this repository: commit 131b7b7)
 #
 # 1. small fix, independent
 0001-speculative-draft-mtp-honours-the-per-call-draft-lim.patch
@@ -18,3 +19,10 @@
 0022-ggml-backend-scheduler-events-without-pipeline-paral.patch
 0023-common-do-not-add-samplers-that-their-parameters-dis.patch
 0024-CUDA-stage-the-copies-between-GPUs-without-peer-acce.patch
+# 13-14. images do not stop the other requests
+0025-server-encode-the-images-without-blocking-the-other-.patch
+0026-CUDA-GGML_CUDA_NO_BATCH_PIN-1-saves-the-sequence-sta.patch
+# 15-17. cheaper sampling
+0027-sampling-take-only-the-top-k-candidates-plus-the-pen.patch
+0028-llama-build-only-the-sampling-chains-that-the-ubatch.patch
+0029-llama-one-top-k-for-all-the-rows-of-the-backend-samp.patch

@@ -285,7 +285,8 @@ llama-server -m Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --mmproj mmproj.gguf -np
 ### The current base of this repository
 
 The series in [`patches/`](../patches) is now on llama.cpp master of 22 December 2026 (`feee865c`). The same profiles with that engine and
-all 17 patches (CUDA 12.9, Windows), alternated with the engine of the previous tables while a download was running on the PC:
+all 17 patches (CUDA 12.9, Windows), next to the engine of the previous tables. The last two values of each engine with four agents were
+measured alternating both; a download was running on the PC during the runs of the new engine:
 
 | Engine | 4 agents, total tok/s | 1 agent, tok/s | other two agents during a 1920x1080 image |
 |---|---|---|---|

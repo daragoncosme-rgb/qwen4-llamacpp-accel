@@ -18,7 +18,7 @@ function G { & git -c core.autocrlf=false -c safe.directory=* -C $LlamaDir @args
 
 if (-not (Test-Path (Join-Path $LlamaDir '.git'))) {
     Write-Host "Cloning llama.cpp into $LlamaDir ..." -ForegroundColor Cyan
-    & git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git $LlamaDir
+    & git clone -c core.autocrlf=false --filter=blob:none https://github.com/ggml-org/llama.cpp.git $LlamaDir
     if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
 }
 if ((G status --porcelain --untracked-files=no) -ne $null) { throw "llama.cpp has uncommitted changes in $LlamaDir; commit or stash them first" }

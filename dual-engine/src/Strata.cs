@@ -66,6 +66,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
             long c2 = arg.Entero("--ctx-size", 0);
             CtxPorSlot = c2 > 0 ? Math.Max(4096, c2 / Slots) : long.TryParse(mc, out var n2) ? n2 : 0;
             Imagenes = _generico["vision"] != null || _generico["args"]!.AsArray().Any(x => x?.ToString() == "--vision");
+            _bloques = g.TryGetValue(arq + ".block_count", out var bc) && bc is long nb ? (int)nb : 0;
             Reg.Motor(Reg.T($"modelo {arq} con la configuracion de Strata {rc}", $"model {arq} with Strata's run config {rc}"));
             return;
         }
@@ -452,6 +453,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
 
     // ------------------------------------------------------------ any other model: Strata's own run config
     private JsonObject? _generico;
+    private int _bloques;
     private string? _rc;
 
     private static string? Valor(JsonArray a, string o) { for (int i = a.Count - 2; i >= 0; i--) if (a[i]?.ToString() == o) return a[i + 1]?.ToString(); return null; }
@@ -505,6 +507,47 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
             Reg.Motor(Reg.T("opciones pasadas a Strata: ", "options passed to Strata: ") + string.Join(" ", mias));
         }
         cfg["parallel"] = Slots; cfg["open_browser"] = false; cfg["model_name"] = Alias;
+        // the cards llama.cpp was told to use (--device, -ts with a share, -mg the main one): Strata's layer split over them, Main last
+        // (its "gpu" list in stage order). Only when the command line names more than one card; else the run config's own choice.
+        var gpus = Tarjetas();
+        var lista = gpus;
+        if (V("-dev", "--device") is { } dv && !dv.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            var dd = dv.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(x => Cuda(gpus, x)).ToList();
+            lista = dd.All(x => x != null) ? dd! : gpus;
+        }
+        var cand = lista;
+        if (V("-ts", "--tensor-split") is { } ts)
+        {
+            var w = ts.Split(new[] { ',', '/' }, StringSplitOptions.TrimEntries).Select(x => double.TryParse(x, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var f) ? f : 0).ToList();
+            var con = lista.Where((g, i) => i < w.Count && w[i] > 0).ToList();
+            if (con.Count > 0) cand = con;
+        }
+        if (V("-dev", "--device") != null && cand.Count >= 2)
+        {
+            Gpu? main = V("-mg", "--main-gpu") is { } mg && int.TryParse(mg, out var im) && im >= 0 && im < lista.Count && cand.Contains(lista[im]) ? lista[im] : cand.MaxBy(g => g.MiB);
+            var orden = cand.Where(g => g != main).OrderBy(g => g.MiB).Append(main!).ToList();
+            cfg["gpu"] = new JsonArray(orden.Select(g => (JsonNode)JsonValue.Create(g.Indice)!).ToArray());
+            cfg["gpu_order"] = "as_given";
+            cfg.Remove("gpu_roles");
+            // the share of each card, as llama.cpp splits: -ts, or the cards' memory when there is no -ts. Strata's "layer_split" is the first layer
+            // of each later card in stage order (helpers first, Main last), e.g. "6" = layers 0-5 on the helper and 6-23 on Main. Its own "auto"
+            // leaves a small card empty, which is not what was asked for.
+            if (_bloques > 1)
+            {
+                var wts = V("-ts", "--tensor-split") is { } t2 ? t2.Split(new[] { ',', '/' }, StringSplitOptions.TrimEntries).Select(x => double.TryParse(x, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var f) ? f : 0).ToList() : null;
+                double Peso(Gpu g) { int i = lista.IndexOf(g); return wts != null && i >= 0 && i < wts.Count ? wts[i] : g.MiB; }
+                double tot = orden.Sum(Peso);
+                var k = orden.Select(g => Math.Max(1, (int)Math.Round(_bloques * Peso(g) / tot))).ToList();
+                k[^1] += _bloques - k.Sum();                                   // the rounding goes to Main
+                while (k[^1] < 1) { int j = k.FindIndex(x => x > 1); if (j < 0) break; k[j]--; k[^1]++; }
+                var starts = new List<int>(); int acc = 0;
+                for (int i = 0; i < k.Count - 1; i++) { acc += k[i]; starts.Add(acc); }
+                cfg["layer_split"] = string.Join(",", starts);
+                Reg.Motor(Reg.T($"reparto de capas: {string.Join(", ", orden.Select((g, i) => $"{g.Nombre} {k[i]}"))} de {_bloques}", $"layer split: {string.Join(", ", orden.Select((g, i) => $"{g.Nombre} {k[i]}"))} of {_bloques}"));
+            }
+            Reg.Motor(Reg.T($"tarjetas: {string.Join(" + ", orden.Select(g => g.Nombre))} (la ultima es la principal)", $"cards: {string.Join(" + ", orden.Select(g => g.Nombre))} (the last one is Main)"));
+        }
         var reg = Path.Combine(AppContext.BaseDirectory, "registros"); Directory.CreateDirectory(reg);
         Puerto = Procesos.PuertoLibre();
         var id = $"{DateTime.Now:yyyyMMdd-HHmmss}-{Puerto}";

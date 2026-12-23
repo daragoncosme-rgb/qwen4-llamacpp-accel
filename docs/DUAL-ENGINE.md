@@ -123,7 +123,10 @@ build their settings itself: it uses the **run config that Strata wrote for the 
 * `--strata-config FILE` names that run config. Without it, the newest run config of Strata whose `--native` is the `-m` file is used.
 * From the command line it takes `-np` (the slots), `-c` (the context, per slot as for Qwen4), `--strata-<option> [value]` and
   `--strata-set key=value`; the rest is what Strata chose for the model and this PC (its own fit of VRAM, RAM and drafter).
-* The card choice is the run config's (`"gpu"`): every card is visible to it, in PCI order, as when Strata wrote it.
+* The cards: the run config's choice (`"gpu"`), unless `--device` names more than one card. Then those with a share in `-ts`
+  become Strata's layer split, Main last (the one of `-mg`, else the one with the most memory), with `"layer_split"` from the `-ts`
+  shares (or from each card's memory without `-ts`). Strata may still keep a card without peer-to-peer access out of the expert
+  pool: on an RTX 3060 + GTX 1650 (PCIe x4, no P2P) Inkling-2-Mini placed no experts on the GTX 1650 and ran at the same speed.
 * Install the model's engine first (`strata launch` does it, or `strata update` for an installed one).
 
 Measured: Inkling-2-Mini UD-Q8_K_XL (22.9 GB) on an RTX 3060 12 GB + RAM, 128K context, one slot: loaded in 105 s, 15.6 tok/s.

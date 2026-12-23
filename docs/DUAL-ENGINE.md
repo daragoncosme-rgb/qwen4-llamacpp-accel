@@ -73,7 +73,7 @@ needed, because the large lookup table (PLE) is read from its second file.
 | `--spec-type ngram-*` | text-match drafts only, no MTP |
 | `--spec-type draft-dflash*` + `-md PACK` | `"drafting": "dflash2"` + `--draft-model PACK`: Strata's server writes the DFlash2 options itself (one slot; PACK from Strata's `tools/dflash2_pack.py`) |
 | other `--spec-type` values (`draft-simple`, `draft-eagle3`, ...) | no such drafter in Strata: the default, said in the log |
-| `--spec-draft-n-max N` | `--spec N` |
+| `--spec-draft-n-max N` (`--draft-max`, `--draft-n`, `--draft`) | `--spec N` |
 | `--spec-draft-p-min P` | `--spec-min-p P` |
 | `--spec-ngram-mod-n-match`, `--spec-ngram-*-size-n` | `--suffix-draft N` |
 | `--spec-ngram-mod-n-max`, `--spec-ngram-*-size-m` | `--lookup-max-t N` (at most 16) |

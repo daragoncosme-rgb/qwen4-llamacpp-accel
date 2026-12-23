@@ -278,8 +278,13 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         if (txt == null) return;
         usadas.UnionWith(["--chat-template", "--chat-template-file"]);
         var src = Path.Combine(_dir, "pack", "tokenizer");
-        var dst = Path.Combine(AppContext.BaseDirectory, "registros", "plantilla-" + (uint)txt.GetHashCode());
-        Directory.CreateDirectory(dst);
+        // the folder is named by the template's content (SHA-256): the same template reuses it; those of other templates not used for a day are removed
+        var id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(txt)))[..16].ToLowerInvariant();
+        var reg = Path.Combine(AppContext.BaseDirectory, "registros");
+        var dst = Path.Combine(reg, "plantilla-" + id);
+        try { foreach (var viejo in Directory.GetDirectories(reg, "plantilla-*")) if (!viejo.Equals(dst, StringComparison.OrdinalIgnoreCase)
+                                                                                                && Directory.GetLastWriteTime(viejo) < DateTime.Now.AddDays(-1)) Directory.Delete(viejo, true); } catch { }
+        Directory.CreateDirectory(dst); Directory.SetLastWriteTime(dst, DateTime.Now);       // in use: another server started today may still read its own
         foreach (var x in Directory.GetFiles(src)) File.Copy(x, Path.Combine(dst, Path.GetFileName(x)), true);
         File.WriteAllText(Path.Combine(dst, "chat_template.jinja"), txt);
         _tokenizer = dst; hecho.Add(de + " -> " + Reg.T("plantilla de esta sesion", "this start's template"));
@@ -323,7 +328,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         void Igual(string o) => Si([o], o, V(o));
 
         // speculation
-        Si(["--spec-draft-n-max"], df ? "--draft-cap" : "--spec", Num(V("--spec-draft-n-max")));
+        Si(["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"], "--spec", Num(V("--spec-draft-n-max", "--draft-max", "--draft-n", "--draft")));
         Si(["--spec-draft-p-min", "--draft-p-min"], df ? "--draft-conf" : "--spec-min-p", Num(V("--spec-draft-p-min", "--draft-p-min")));
         Si(["--spec-ngram-mod-n-match", "--spec-ngram-simple-size-n", "--spec-ngram-map-k-size-n", "--spec-ngram-map-k4v-size-n"], "--suffix-draft",
            Num(V("--spec-ngram-mod-n-match", "--spec-ngram-simple-size-n", "--spec-ngram-map-k-size-n", "--spec-ngram-map-k4v-size-n")));
@@ -395,6 +400,11 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         }
 
         if (hecho.Count > 0) Reg.Motor(Reg.T("opciones pasadas a Strata: ", "options passed to Strata: ") + string.Join(" · ", hecho));
+        // one value per option: the last one wins (a --strata-<option> after the translated one, --no-cache-prompt after -ctxcp)
+        var grupos = new List<List<string>>();
+        foreach (var x in r) { if (Argumentos.EsOpcion(x) || grupos.Count == 0) grupos.Add([x]); else grupos[^1].Add(x); }
+        var ultimo = grupos.Select((g, i) => (g[0], i)).GroupBy(t => t.Item1).ToDictionary(g => g.Key, g => g.Max(t => t.i));
+        r = grupos.Where((g, i) => ultimo[g[0]] == i).SelectMany(g => g).ToList();
         foreach (var o in new[] { "-dev", "--device", "-ts", "--tensor-split", "-mg", "--main-gpu", "-mmdev", "--mmproj-device", "--mmproj-offload", "--no-mmproj-offload", "-s", "--seed",
                                   "-j", "--json-schema", "-jf", "--json-schema-file", "-l", "--logit-bias" }) usadas.Add(o);
         var sin = arg.Lista.Select(x => x.Opcion).Where(o => !usadas.Contains(o) && !Regex.IsMatch(o, @"^--(no-)?(ui|webui|tools|chat-template|reasoning-format|path$|media-path|mcp|props$|agent)")).Distinct().ToList();

@@ -23,7 +23,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
     // ------------------------------------------------------------ check
     public void Comprobar()
     {
-        foreach (var f in new[] { aj.Python, aj.StrataExe, Path.Combine(aj.StrataControl, "serve", "server.py") })
+        foreach (var f in new[] { aj.Python, Path.Combine(aj.StrataControl, "serve", "server.py") })
             if (!File.Exists(f)) throw new NoPuede(Reg.T("falta ", "missing: ") + f);
         Modelo = arg.Valor("--model") ?? throw new NoPuede(Reg.T("no se indico el modelo (-m)", "no model given (-m)"));
         if (!File.Exists(Modelo)) throw new NoPuede(Reg.T("no existe el modelo ", "the model does not exist: ") + Modelo);
@@ -31,11 +31,23 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         try { g = Gguf.Leer(Modelo); } catch (Exception e) { throw new NoPuede(Reg.T("no se pudo leer el GGUF: ", "cannot read the GGUF: ") + e.Message); }
         long N(string k) => g.TryGetValue("qwen4exp." + k, out var v) && v is long n ? n : 0;
         var arq = g.GetValueOrDefault("general.architecture") as string ?? "?";
-        if (arq != "qwen4exp" || N("embedding_length") != 2048 || N("expert_count") != 256)
-            throw new NoPuede(Reg.T($"este modelo ({arq}) no es Qwen4-35B-A3B", $"this model ({arq}) is not Qwen4-35B-A3B"));
+        bool qwen4 = arq == "qwen4exp" && N("embedding_length") == 2048 && N("expert_count") == 256;
+        // any other model Strata runs: the run config Strata itself wrote for it (strata launch --model-path), given with --strata-config or found beside Strata
+        var rc = V("--strata-config") is { } rc0 && File.Exists(rc0) ? rc0 : null;
+        if (rc == null && !qwen4) rc = ConfigDeStrata(Modelo);
+        if (rc != null && (!qwen4 || V("--strata-config") != null))
+        {
+            try { _generico = JsonNode.Parse(File.ReadAllText(rc)) as JsonObject; } catch (Exception e) { throw new NoPuede(Reg.T($"no se pudo leer la configuracion de Strata {rc}: {e.Message}", $"cannot read Strata's run config {rc}: {e.Message}")); }
+            if (_generico == null || _generico["args"] is not JsonArray) throw new NoPuede(Reg.T($"{rc} no es una configuracion de Strata", $"{rc} is not a Strata run config"));
+            _rc = rc;
+        }
+        else if (!qwen4)
+            throw new NoPuede(Reg.T($"este modelo ({arq}) no es Qwen4-35B-A3B y Strata no tiene configuracion para el (creala en ClusterControl: Sistema > Motores de Strata)",
+                                    $"this model ({arq}) is not Qwen4-35B-A3B and Strata has no run config for it (make one with `strata launch --model-path`)"));
+        if (_generico == null && !File.Exists(aj.StrataExe)) throw new NoPuede(Reg.T("falta ", "missing: ") + aj.StrataExe);
         var m = Regex.Match(Modelo, @"-00001-of-(\d{5})\.gguf$", RegexOptions.IgnoreCase);
         _ple = m.Success ? Modelo[..m.Index] + $"-00002-of-{m.Groups[1].Value}.gguf" : "";
-        if (!File.Exists(_ple)) throw new NoPuede(Reg.T("falta la segunda parte del modelo (la tabla PLE)", "the second part of the model (the PLE table) is missing"));
+        if (_generico == null && !File.Exists(_ple)) throw new NoPuede(Reg.T("falta la segunda parte del modelo (la tabla PLE)", "the second part of the model (the PLE table) is missing"));
         Alias = (arg.Valor("--alias") ?? Path.GetFileName(Modelo)).Split(',')[0];
         // what changes the model or the kind of server and Strata cannot do: llama.cpp answers instead (a start without it would give other answers)
         foreach (var (ops, que) in new (string[], string)[]
@@ -46,6 +58,17 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
             if (arg.Lista.Any(x => ops.Contains(x.Opcion)))
                 throw new NoPuede(Reg.T($"Strata no admite {que} ({ops[0]})", $"Strata does not do {que} ({ops[0]})"));
 
+        if (_generico != null)
+        {
+            // the run config decides; what the command line says (-np, -c) wins over it
+            Slots = arg.Lista.Any(x => x.Opcion is "-np" or "--parallel") ? (int)Math.Clamp(arg.Entero("--parallel", 1), 1, 64) : (int)(_generico["parallel"]?.GetValue<long>() ?? 1);
+            var mc = Valor(_generico["args"]!.AsArray(), "--max-context");
+            long c2 = arg.Entero("--ctx-size", 0);
+            CtxPorSlot = c2 > 0 ? Math.Max(4096, c2 / Slots) : long.TryParse(mc, out var n2) ? n2 : 0;
+            Imagenes = _generico["vision"] != null || _generico["args"]!.AsArray().Any(x => x?.ToString() == "--vision");
+            Reg.Motor(Reg.T($"modelo {arq} con la configuracion de Strata {rc}", $"model {arq} with Strata's run config {rc}"));
+            return;
+        }
         Slots = (int)Math.Clamp(arg.Entero("--parallel", 1), 1, 8);
         long c = arg.Entero("--ctx-size", 0);
         if (c <= 0) c = Math.Min(65536L * Slots, 262144);
@@ -56,6 +79,12 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
     // ------------------------------------------------------------ prepare (once per model)
     public void Preparar(CancellationToken ct)
     {
+        if (_generico != null)       // Strata prepared it (its own setup); the helper's dummy model goes to registros
+        {
+            _dir = Path.Combine(AppContext.BaseDirectory, "registros", "aux-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Modelo)))[..12].ToLowerInvariant());
+            Directory.CreateDirectory(_dir);
+            return;
+        }
         var fi = new FileInfo(Modelo);
         var nombre = Regex.Replace(Path.GetFileNameWithoutExtension(Modelo), @"-00001-of-\d+$", "") + "_" + (fi.Length / 1000 % 1000000).ToString("x") + fi.LastWriteTimeUtc.ToString("yyMMddHHmm");
         nombre = Regex.Replace(nombre, @"[^\w.-]", "_");
@@ -155,6 +184,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
     // ------------------------------------------------------------ start
     public void Arrancar()
     {
+        if (_generico != null) { ArrancarGenerico(); return; }
         var gpus = Tarjetas();
         var gpu = Elegir(gpus) ?? throw new NoPuede(Reg.T("no hay una NVIDIA compatible con Strata", "no NVIDIA GPU that Strata supports"));
         if (gpu.MiB < 6000) throw new NoPuede(Reg.T($"la {gpu.Nombre} tiene poca memoria para Strata", $"the {gpu.Nombre} has too little memory for Strata"));
@@ -418,6 +448,76 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         int j = a.IndexOf(o);
         if (j >= 0) { a.RemoveAt(j); if (j < a.Count && !Argumentos.EsOpcion(a[j])) a.RemoveAt(j); }
         a.Add(o); if (v != null) a.Add(v);
+    }
+
+    // ------------------------------------------------------------ any other model: Strata's own run config
+    private JsonObject? _generico;
+    private string? _rc;
+
+    private static string? Valor(JsonArray a, string o) { for (int i = a.Count - 2; i >= 0; i--) if (a[i]?.ToString() == o) return a[i + 1]?.ToString(); return null; }
+
+    /// <summary>The run config Strata wrote for this model file (strata launch --model-path / setup): the newest one whose --native, --model or model path is this file.</summary>
+    private static string? ConfigDeStrata(string modelo)
+    {
+        var raiz = Environment.GetEnvironmentVariable("STRATA_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Strata");
+        var dirs = new[] { Path.Combine(raiz, "install"), Path.Combine(raiz, "launch"), Path.Combine(raiz, "state", "launch"),
+                           Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Strata", "launch") };
+        var full = Path.GetFullPath(modelo);
+        foreach (var f in dirs.Where(Directory.Exists).SelectMany(d => Directory.GetFiles(d, "*.json", SearchOption.TopDirectoryOnly)).OrderByDescending(File.GetLastWriteTimeUtc))
+            try
+            {
+                var t = File.ReadAllText(f);
+                if (!t.Contains("\"args\"")) continue;
+                var j = JsonNode.Parse(t) as JsonObject; if (j?["args"] is not JsonArray a) continue;
+                var nat = Valor(a, "--native") ?? Valor(a, "--model") ?? j["model_path"]?.ToString() ?? j["model"]?.ToString();
+                if (nat != null && string.Equals(Path.GetFullPath(nat), full, StringComparison.OrdinalIgnoreCase)) return f;
+            }
+            catch { }
+        return null;
+    }
+
+    private void ArrancarGenerico()
+    {
+        var cfg = (JsonObject)_generico!.DeepClone();
+        var a = cfg["args"]!.AsArray().Select(x => x?.ToString() ?? "").ToList();
+        var mias = new List<string>();
+        // what the command line sets: the context per slot, and any Strata option (--strata-<option>) or server key (--strata-set)
+        if (arg.Entero("--ctx-size", 0) > 0) mias.AddRange(["--max-context", CtxPorSlot.ToString()]);
+        for (int i = 0; i < arg.Crudos.Count; i++)
+        {
+            var x = arg.Crudos[i]; if (!x.StartsWith("--strata-") || x == "--strata-config") { if (x == "--strata-config") i++; continue; }
+            string? v = i + 1 < arg.Crudos.Count && !Argumentos.EsOpcion(arg.Crudos[i + 1]) ? arg.Crudos[++i] : null;
+            if (x == "--strata-set")
+            {
+                var kv = v?.Split('=', 2); if (kv is not { Length: 2 }) continue;
+                JsonNode? val; try { val = JsonNode.Parse(kv[1]); } catch { val = JsonValue.Create(kv[1]); }
+                cfg[kv[0].Trim()] = val; continue;
+            }
+            mias.Add("--" + x["--strata-".Length..]); if (v != null) mias.Add(v);
+        }
+        for (int i = 0; i < mias.Count; i++) Poner(a, [.. mias], ref i);
+        cfg["args"] = new JsonArray(a.Select(x => (JsonNode)x!).ToArray());
+        if (mias.Count > 0)
+        {
+            var ua = cfg["user_args"] as JsonArray ?? new JsonArray();
+            foreach (var x in mias) ua.Add((JsonNode)JsonValue.Create(x)!);
+            cfg["user_args"] = ua;
+            Reg.Motor(Reg.T("opciones pasadas a Strata: ", "options passed to Strata: ") + string.Join(" ", mias));
+        }
+        cfg["parallel"] = Slots; cfg["open_browser"] = false; cfg["model_name"] = Alias;
+        var reg = Path.Combine(AppContext.BaseDirectory, "registros"); Directory.CreateDirectory(reg);
+        Puerto = Procesos.PuertoLibre();
+        var id = $"{DateTime.Now:yyyyMMdd-HHmmss}-{Puerto}";
+        _registro = Path.Combine(reg, id + ".motor.log"); cfg["log"] = _registro;
+        var fc = Path.Combine(reg, id + ".json"); File.WriteAllText(fc, cfg.ToJsonString(new() { WriteIndented = true }));
+        Reg.Motor(Reg.T($"strata ({cfg["arch"]}): {Slots} agente(s), {CtxPorSlot} de contexto, imagenes {(Imagenes ? "si" : "no")}", $"strata ({cfg["arch"]}): {Slots} slot(s), {CtxPorSlot} of context, images {(Imagenes ? "on" : "off")}"));
+        var i2 = Procesos.Info(aj.Python, [Path.Combine("serve", "server.py"), "--engine", "strata", "--config", fc, "--host", "127.0.0.1", "--port", Puerto.ToString()]);
+        i2.WorkingDirectory = aj.StrataControl;
+        var e = i2.Environment;
+        // the cards as Strata's own launch saw them (all of them, in PCI order): the run config's GPU choice refers to them
+        e["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"; e.Remove("CUDA_VISIBLE_DEVICES"); e["PYTHONUTF8"] = "1"; e["PYTHONUNBUFFERED"] = "1"; e["STRATA_API_KEY"] = Clave;
+        foreach (var (k, v) in aj.StrataEnv) e[k] = v;
+        Proceso = Procesos.Lanzar(i2, l => { if (l.Trim().Length > 0) Reg.Linea("[strata] " + l.Replace("[strata] ", "").Trim()); });
     }
 
     public string UltimoError()

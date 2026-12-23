@@ -113,6 +113,21 @@ its automatic adjustments do not change them.
 own `--help`) are dropped with a log line. If the model is not one that Strata can run, or Strata fails to start, llama.cpp is started instead
 (`"FallbackToLlama": false` turns this off).
 
+
+## Other models Strata runs (Inkling-2-Mini, Muse Glimmer, Hy4-Flash, ...)
+
+Strata runs more models than Qwen4-35B-A3B, each with its own engine (`strata-inkling`, `strata-glimmer`, ...). The dual engine does not
+build their settings itself: it uses the **run config that Strata wrote for the model** (`strata launch --model-path FILE` writes it to
+`%LOCALAPPDATA%\Strata\launch\<name>.json`).
+
+* `--strata-config FILE` names that run config. Without it, the newest run config of Strata whose `--native` is the `-m` file is used.
+* From the command line it takes `-np` (the slots), `-c` (the context, per slot as for Qwen4), `--strata-<option> [value]` and
+  `--strata-set key=value`; the rest is what Strata chose for the model and this PC (its own fit of VRAM, RAM and drafter).
+* The card choice is the run config's (`"gpu"`): every card is visible to it, in PCI order, as when Strata wrote it.
+* Install the model's engine first (`strata launch` does it, or `strata update` for an installed one).
+
+Measured: Inkling-2-Mini UD-Q8_K_XL (22.9 GB) on an RTX 3060 12 GB + RAM, 128K context, one slot: loaded in 105 s, 15.6 tok/s.
+
 ## What answers each request
 
 | Request | Answered by |

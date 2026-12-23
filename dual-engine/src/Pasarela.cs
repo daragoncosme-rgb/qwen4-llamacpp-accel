@@ -160,6 +160,29 @@ public sealed class Pasarela(Argumentos arg, Strata st, string? clave)
             else if (arg.Entero("--n-predict", arg.Entero("--predict", -1)) is > 0 and var d) j["max_tokens"] = d;
         }
         else if (j["max_tokens"] is JsonValue mt && mt.TryGetValue<long>(out var m) && m <= 0) j.Remove("max_tokens");       // -1 = no limit
+        // -s: the seed of the requests that set none (-1 = a random one each time, as in llama.cpp)
+        if (!j.ContainsKey("seed") && long.TryParse(arg.Valor("--seed"), out var sd) && sd >= 0) j["seed"] = sd;
+        // -j / -jf: a JSON schema for every answer of the requests that ask for no format
+        if (!j.ContainsKey("response_format") && !j.ContainsKey("json_schema"))
+        {
+            var sch = arg.Valor("-j") ?? arg.Valor("--json-schema");
+            if (sch == null && (arg.Valor("-jf") ?? arg.Valor("--json-schema-file")) is { } jf && File.Exists(jf)) sch = File.ReadAllText(jf);
+            if (sch != null) try { j["response_format"] = new JsonObject { ["type"] = "json_schema", ["json_schema"] = new JsonObject { ["name"] = "schema", ["schema"] = JsonNode.Parse(sch) } }; } catch { }
+        }
+        // -l TOKEN+BIAS / TOKEN-BIAS (repeatable): the logit bias of the requests that set none; -inf bans the token
+        if (!j.ContainsKey("logit_bias"))
+        {
+            var lb = new JsonObject();
+            foreach (var (o, v) in arg.Lista)
+                if (o is "-l" or "--logit-bias" && v != null && System.Text.RegularExpressions.Regex.Match(v, @"^(\d+)([+-].+)$") is { Success: true } m)
+                {
+                    var b2 = m.Groups[2].Value.Trim();
+                    double val = b2.EndsWith("inf", StringComparison.OrdinalIgnoreCase) ? (b2.StartsWith('-') ? -100 : 100)
+                               : double.TryParse(b2, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d2) ? d2 : 0;
+                    lb[m.Groups[1].Value] = val;
+                }
+            if (lb.Count > 0) j["logit_bias"] = lb;
+        }
         if (arg.Valor("--chat-template-kwargs") is { } kw)
             try
             {

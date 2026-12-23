@@ -67,29 +67,39 @@ needed, because the large lookup table (PLE) is read from its second file.
 | `-m` | the prepared model + the PLE table of the original file |
 | `-c`, `-np` | context per slot = `-c` / `-np`, and parallel slots; `--kv-unified-per-slot N` sets the context per slot |
 | `-ctk`, `-ctv` | `--kv`: `q8_0` → int8, `q4_0` → q4_0, `f16`/`bf16` → fp16, K `q8_0` + V `q4_*` → k8v4 |
+| `-dev`, `-ts`, `-mg` | which card Strata runs on, as llama.cpp chooses its main one: the cards of `--device`, those with a share in `-ts`, `-mg`; without them the supported card with the most memory. Strata runs on one card (the log names the others) |
 | `--spec-type none` | no drafts at all (`--suffix-draft 0 --lookup-max-t 0`, no MTP) |
 | `--spec-type draft-mtp` | the MTP head, also with several slots (`--batch-mtp`) |
 | `--spec-type ngram-*` | text-match drafts only, no MTP |
-| `--spec-type draft-dflash*` + `-md DIR` | `--draft dflash2 --draft-model DIR --draft-fallback mtp` (DIR: a pack from Strata's `tools/dflash2_pack.py`) |
-| `--spec-draft-n-max N` | `--spec N` (`--draft-cap N` with DFlash2) |
-| `--spec-draft-p-min P` | `--spec-min-p P` (`--draft-conf P` with DFlash2) |
+| `--spec-type draft-dflash*` + `-md PACK` | `"drafting": "dflash2"` + `--draft-model PACK`: Strata's server writes the DFlash2 options itself (one slot; PACK from Strata's `tools/dflash2_pack.py`) |
+| other `--spec-type` values (`draft-simple`, `draft-eagle3`, ...) | no such drafter in Strata: the default, said in the log |
+| `--spec-draft-n-max N` | `--spec N` |
+| `--spec-draft-p-min P` | `--spec-min-p P` |
 | `--spec-ngram-mod-n-match`, `--spec-ngram-*-size-n` | `--suffix-draft N` |
 | `--spec-ngram-mod-n-max`, `--spec-ngram-*-size-m` | `--lookup-max-t N` (at most 16) |
 | `--spec-draft-sampling greedy/probabilistic` | `--no-coupled-draft` / `--coupled-draft` |
 | `--spec-draft-vocab-file F` | `--mtp-draft-vocab F` |
 | `-t N` | `--pool-workers N-1` (Strata's host thread also works the CPU expert pool) |
-| `-b N` | `--prefill N` (prompt chunk, 256 to 32768) |
+| `-C MASK`, `-Cr LO-HI` | `--pool-cores` (the logical processors of the mask, or the range) |
+| `-ub N` (else `-b N`) | `--prefill N`: the prompt chunk, 256 to 32768 (llama.cpp computes the prompt in chunks of `-ub`) |
+| `-lm mmap` / `-lm mlock`, `--mlock` | `--mmap-experts` / `--resident-experts` (the other modes: Strata's resident arena) |
 | `--cache-ram N` | `--conversation-cache-mib N` |
-| `--ctx-checkpoints N` | `--prompt-cache N` |
+| `--ctx-checkpoints N`; `--no-cache-prompt` | `--prompt-cache N`; `--prompt-cache 0` |
+| `--checkpoint-min-step N` | `--prompt-cache-every N` |
 | `--fit-target N[,...]` | `--vram-reserve-mib N` (the first value) |
 | `--rope-scaling`, `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`, `--yarn-*` | the same options |
-| `--control-vector`, `--control-vector-scaled`, `--control-vector-layer-range` | the same options |
+| `--control-vector`, `--control-vector-scaled` (repeatable), `--control-vector-layer-range A B` | the same options |
+| `--mmproj-device CUDAn` / `cpu`, `--no-mmproj-offload` | where the image reader runs: that card, the main card, or the CPU |
+| `--chat-template-file F`, `--chat-template` with a Jinja text | this start uses that template (a copy of the tokenizer folder with it); a template *name* (chatml, ...) has no file: the model's own, said in the log |
+| `--sleep-idle-seconds N` | `idle_unload_s` of Strata's server |
+| `--reasoning-effort`, `--reasoning off` | `reasoning_effort` of Strata's server (off, low, high, xhigh; `medium` becomes high) |
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`, `-s`, `-n`, `--reasoning-budget`, `--chat-template-kwargs`, `-j`, `-jf`, `-l` | defaults for the requests that do not set them; `top-k` above 64 becomes 64 |
 | `--strata-<option> [value]` | `--<option> [value]`: any Strata engine option, as it is (llama.cpp never gets it) |
 | `--strata-set key=value` | a key of Strata's server configuration (`value` is JSON, or text), e.g. `--strata-set idle_unload_s=600` |
 | `--mmproj`, `--image-max-tokens` | Strata's image reader (see below) |
-| `--temp`, `--top-k`, `--top-p`, `--reasoning-budget`, `-n`, ... | defaults for the requests that do not set them; `top-k` above 64 becomes 64 |
-| `--host`, `--port`, `--api-key`, `-a`, `--jinja`, `--tools`, chat template | the same behavior |
-| `-ngl`, `-ts`, `-sm`, `--device`, `--override-tensor`, `--moe-cache-mib`, `-ub`, `-tb`, `-fa`, ... | ignored: Strata places and sizes everything itself |
+| `--host`, `--port`, `--api-key`, `-a`, `--jinja`, `--tools`, `--metrics`, `--slots` | the same behavior |
+| `--lora`, `--embedding`, `--rerank`, `--pooling`, `--override-kv`, `--grammar` | Strata cannot do them, and a start without them would answer differently: **llama.cpp is started instead** |
+| `-ngl`, `-sm`, `--override-tensor`, `--moe-cache-mib`, `-tb`, `-fa`, `--poll`, ... | no counterpart: Strata places and sizes everything itself |
 
 The options that are translated, and those that have no counterpart, are listed in the log at each start
 (`[motor] options passed to Strata: ...` and `[motor] no Strata counterpart: ...`). They also go into the `user_args` of Strata's server, so

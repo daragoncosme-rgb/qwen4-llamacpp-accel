@@ -37,6 +37,14 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         _ple = m.Success ? Modelo[..m.Index] + $"-00002-of-{m.Groups[1].Value}.gguf" : "";
         if (!File.Exists(_ple)) throw new NoPuede(Reg.T("falta la segunda parte del modelo (la tabla PLE)", "the second part of the model (the PLE table) is missing"));
         Alias = (arg.Valor("--alias") ?? Path.GetFileName(Modelo)).Split(',')[0];
+        // what changes the model or the kind of server and Strata cannot do: llama.cpp answers instead (a start without it would give other answers)
+        foreach (var (ops, que) in new (string[], string)[]
+        {
+            (["--lora", "--lora-scaled"], "LoRA"), (["--embedding", "--embeddings"], "embeddings"), (["--rerank", "--reranking"], "reranking"),
+            (["--pooling"], "pooling"), (["--override-kv"], "--override-kv"), (["--grammar", "--grammar-file"], Reg.T("gramatica GBNF", "a GBNF grammar")),
+        })
+            if (arg.Lista.Any(x => ops.Contains(x.Opcion)))
+                throw new NoPuede(Reg.T($"Strata no admite {que} ({ops[0]})", $"Strata does not do {que} ({ops[0]})"));
 
         Slots = (int)Math.Clamp(arg.Entero("--parallel", 1), 1, 8);
         long c = arg.Entero("--ctx-size", 0);
@@ -110,6 +118,37 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         if (string.IsNullOrWhiteSpace(ver)) return l;
         return ver.Split(',', StringSplitOptions.TrimEntries).Select(v => l.FirstOrDefault(g => g.Uuid.StartsWith(v, StringComparison.OrdinalIgnoreCase) || g.Indice.ToString() == v)).OfType<Gpu>().ToList();
     }
+    /// <summary>"CUDA1" -> that card of the visible ones (CUDA numbers them in CUDA_VISIBLE_DEVICES order); null for anything else.</summary>
+    private static Gpu? Cuda(List<Gpu> l, string? d) => d != null && Regex.Match(d.Trim(), @"^CUDA(\d+)$", RegexOptions.IgnoreCase) is { Success: true } m && int.Parse(m.Groups[1].Value) < l.Count ? l[int.Parse(m.Groups[1].Value)] : null;
+
+    /// <summary>The card Strata runs on, as llama.cpp would choose its main one: --device (the cards it may use), -ts (the ones with a share), -mg (the main one);
+    /// without them the supported card with the most memory. Strata runs on one card: the others of -ts are said in the log.</summary>
+    private Gpu? Elegir(List<Gpu> gpus)
+    {
+        var lista = gpus;
+        if (V("-dev", "--device") is { } dv && !dv.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            var dd = dv.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(x => Cuda(gpus, x)).ToList();
+            if (dd.All(x => x != null)) lista = dd!;
+        }
+        var cand = lista;
+        if (V("-ts", "--tensor-split") is { } ts)
+        {
+            var w = ts.Split(new[] { ',', '/' }, StringSplitOptions.TrimEntries).Select(x => double.TryParse(x, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var f) ? f : 0).ToList();
+            var con = lista.Where((g, i) => i < w.Count && w[i] > 0).ToList();
+            if (con.Count > 0) cand = con;
+        }
+        Gpu? g0 = null;
+        if (V("-mg", "--main-gpu") is { } mg && int.TryParse(mg, out var im) && im >= 0 && im < lista.Count && Sirve(lista[im])) g0 = lista[im];
+        g0 ??= cand.Where(Sirve).MaxBy(g => g.MiB) ?? gpus.Where(Sirve).MaxBy(g => g.MiB);
+        var resto = cand.Where(g => g != g0 && Sirve(g)).Select(g => g.Nombre).ToList();
+        if (resto.Count > 0) Reg.Motor(Reg.T($"Strata usa una sola tarjeta ({g0?.Nombre}); no reparte capas en {string.Join(", ", resto)}",
+                                             $"Strata runs on one card ({g0?.Nombre}); it does not split layers onto {string.Join(", ", resto)}"));
+        _gpus = gpus;
+        return g0;
+    }
+    private List<Gpu> _gpus = [];
+
     // this Strata package needs Turing or newer; no Pascal/Maxwell
     private static bool Sirve(Gpu g) => !Regex.IsMatch(g.Nombre, @"GTX (9|10)\d\d|GT \d|\bP\d{3,4}\b|TITAN X", RegexOptions.IgnoreCase);
 
@@ -117,7 +156,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
     public void Arrancar()
     {
         var gpus = Tarjetas();
-        var gpu = gpus.Where(Sirve).MaxBy(g => g.MiB) ?? throw new NoPuede(Reg.T("no hay una NVIDIA compatible con Strata", "no NVIDIA GPU that Strata supports"));
+        var gpu = Elegir(gpus) ?? throw new NoPuede(Reg.T("no hay una NVIDIA compatible con Strata", "no NVIDIA GPU that Strata supports"));
         if (gpu.MiB < 6000) throw new NoPuede(Reg.T($"la {gpu.Nombre} tiene poca memoria para Strata", $"the {gpu.Nombre} has too little memory for Strata"));
         string P(string f) => Path.Combine(_dir, f);
         // speculation: what --spec-type asks for, else the measured default (MTP with one agent, a short window with several)
@@ -125,10 +164,14 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         bool ninguna = tipo.Split(',').All(t => t.Trim() == "none") && tipo != "";
         bool pideMtp = tipo.Contains("draft-mtp"), pideNgram = tipo.Contains("ngram") && !pideMtp, pideDf = tipo.Contains("dflash");
         var md = V("-md", "--model-draft", "--spec-draft-model");
-        bool df = pideDf && md != null && Directory.Exists(md) && Directory.Exists(P("mtp-rt"));
-        if (pideDf && !df) Reg.Motor(Reg.T("--spec-type dflash: Strata necesita -md con una carpeta de DFlash2 empaquetada (tools/dflash2_pack.py); se sigue sin ella",
-                                           "--spec-type dflash: Strata needs -md with a packed DFlash2 folder (tools/dflash2_pack.py); going on without it"));
-        bool mtp = Directory.Exists(P("mtp-rt")) && !ninguna && !pideNgram && (pideMtp || df || Slots == 1);
+        // DFlash2: Strata's server builds its options itself from "drafting": "dflash2" and --draft-model (one drafter: no MTP layer). One request at a time.
+        bool df = pideDf && md != null && (Directory.Exists(md) || File.Exists(md)) && Slots == 1;
+        if (pideDf && !df) Reg.Motor(Slots > 1 ? Reg.T("--spec-type dflash: Strata solo lo hace con un agente (-np 1); se sigue con lo de siempre", "--spec-type dflash: Strata does it with one slot only (-np 1); going on with the default")
+                                               : Reg.T("--spec-type dflash: Strata necesita -md con un paquete DFlash2 (tools/dflash2_pack.py); se sigue con lo de siempre",
+                                                       "--spec-type dflash: Strata needs -md with a DFlash2 pack (tools/dflash2_pack.py); going on with the default"));
+        if (tipo != "" && !ninguna && !pideMtp && !pideNgram && !pideDf)
+            Reg.Motor(Reg.T($"--spec-type {tipo}: Strata no tiene ese borrador; se sigue con lo de siempre", $"--spec-type {tipo}: Strata has no such drafter; going on with the default"));
+        bool mtp = Directory.Exists(P("mtp-rt")) && !ninguna && !pideNgram && !df && (pideMtp || Slots == 1);
         if (pideMtp && !Directory.Exists(P("mtp-rt"))) Reg.Motor(Reg.T("--spec-type draft-mtp: el modelo no trae cabeza MTP", "--spec-type draft-mtp: the model has no MTP head"));
         var kk = (arg.Valor("--cache-type-k") ?? "q8_0").ToLowerInvariant(); var kvv = (arg.Valor("--cache-type-v") ?? kk).ToLowerInvariant();
         bool F16(string t) => t is "f16" or "bf16" or "f32";
@@ -143,7 +186,7 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         if (CtxPorSlot > residente * 3 / 2) a.AddRange(["--kv-resident", residente.ToString()]);
         a.AddRange(mtp ? ["--mtp", P("mtp-rt"), "--spec", "3", "--spec-min-p", "0.5"] : ["--spec", "2"]);
         if (mtp && Slots > 1) a.Add("--batch-mtp");
-        if (df) a.AddRange(["--draft", "dflash2", "--draft-model", md!, "--draft-fallback", "mtp"]);
+        if (df) { a.AddRange(["--draft-model", md!]); if (File.Exists(P(Path.Combine("mtp-rt", "draft_vocab.bin")))) a.AddRange(["--mtp-draft-vocab", P(Path.Combine("mtp-rt", "draft_vocab.bin"))]); }
         if (ninguna) a.AddRange(["--suffix-draft", "0", "--lookup-max-t", "0"]);
         for (int i = 0; i < aj.StrataArgs.Length; i++) Poner(a, aj.StrataArgs, ref i);
         // what the command line (ClusterControl) sets wins over motor-dual.json and over the server's own adjustments
@@ -153,8 +196,8 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
 
         var cfg = new JsonObject
         {
-            ["exe"] = aj.StrataExe, ["arch"] = "qwen4exp_q4_lite", ["backend"] = "cuda", ["model_name"] = Alias, ["cwd"] = _dir, ["tokenizer"] = P(Path.Combine("pack", "tokenizer")),
-            ["drafting"] = mtp ? "mtp" : "off", ["open_browser"] = false,
+            ["exe"] = aj.StrataExe, ["arch"] = "qwen4exp_q4_lite", ["backend"] = "cuda", ["model_name"] = Alias, ["cwd"] = _dir, ["tokenizer"] = _tokenizer ?? P(Path.Combine("pack", "tokenizer")),
+            ["drafting"] = df ? "dflash2" : mtp ? "mtp" : "off", ["open_browser"] = false,
             // our values win over the automatic adjustments of its server
             ["user_args"] = new JsonArray(new[] { "--vram-reserve-mib", a[a.IndexOf("--vram-reserve-mib") + 1] }.Concat(SinOpcion(mias, "--vram-reserve-mib")).Concat(_dos)
                                           .Select(x => (JsonNode)x!).ToArray()),
@@ -171,11 +214,22 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
             // One slot: on the main GPU, on demand; the server makes room in the expert cache and takes it back after 2 minutes without images.
             // Several slots: the cache cannot shrink while they run, so the reader stays on another GPU (or the CPU), at a smaller size
             var otra = Slots == 1 ? null : gpus.Where(g => g != gpu && Sirve(g) && g.MiB >= 2000).MaxBy(g => g.MiB);
-            bool enGpu = Slots == 1 || otra != null;
+            bool enGpu = Slots == 1 || otra != null, misma = false;
+            // where llama.cpp was told to put the projector: --mmproj-device CUDAn / cpu, --no-mmproj-offload (the CPU)
+            var mdev = V("-mmdev", "--mmproj-device");
+            if (arg.Lista.Any(x => x.Opcion == "--no-mmproj-offload") || mdev is { } md0 && (md0.Equals("cpu", StringComparison.OrdinalIgnoreCase) || md0.Equals("none", StringComparison.OrdinalIgnoreCase)))
+            { otra = null; enGpu = false; }
+            else if (Cuda(gpus, mdev) is { } cg)
+            {
+                if (cg == gpu) { otra = null; enGpu = true; misma = Slots > 1; }
+                else if (Sirve(cg)) { otra = cg; enGpu = true; }
+                else Reg.Motor(Reg.T($"--mmproj-device {mdev}: Strata no puede leer imagenes en la {cg.Nombre}; se usa su regla", $"--mmproj-device {mdev}: Strata cannot read pictures on the {cg.Nombre}; its own rule is used"));
+            }
             var v = new JsonObject { ["exe"] = aj.VisionExe, ["mmproj"] = mm, ["model"] = P("trunk40.gguf"), ["gpu"] = enGpu, ["max_tokens"] = arg.Entero("--image-max-tokens", Slots == 1 ? 1024 : 512) };
             if (otra != null) { v["elastic"] = false; v["env"] = new JsonObject { ["CUDA_VISIBLE_DEVICES"] = otra.Uuid }; }
+            if (misma) v["elastic"] = false;          // several slots on the main card: the reader keeps its memory (the expert cache cannot shrink while they run)
             if (!enGpu) v["threads"] = Math.Max(2, Environment.ProcessorCount / 2);
-            cfg["vision"] = v; a.Add("--vision"); Imagenes = true; donde = Slots == 1 ? Reg.T("la misma tarjeta, a demanda", "the same GPU, on demand") : otra?.Nombre ?? Reg.T("la CPU", "the CPU");
+            cfg["vision"] = v; a.Add("--vision"); Imagenes = true; donde = otra?.Nombre ?? (!enGpu ? Reg.T("la CPU", "the CPU") : misma ? Reg.T("la misma tarjeta", "the same GPU") : Reg.T("la misma tarjeta, a demanda", "the same GPU, on demand"));
         }
         cfg["args"] = new JsonArray(a.Select(x => (JsonNode)x!).ToArray());
 
@@ -199,6 +253,39 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
     // ------------------------------------------------------------ llama-server options -> Strata options
     private readonly Dictionary<string, JsonNode?> _cfgCc = [];
     private readonly List<string> _dos = [];     // an option with two values (--control-vector-layer-range A B)
+    /// <summary>"0xFF" (llama.cpp's CPU mask) -> "0,1,...,7" (the logical processors), null if it is not a mask.</summary>
+    private static string? Mascara(string m)
+    {
+        var h = m.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? m[2..] : m;
+        if (h.Length == 0 || !Regex.IsMatch(h, "^[0-9a-fA-F]+$")) return null;
+        var l = new List<int>();
+        for (int i = 0; i < h.Length; i++)
+        {
+            int d = Convert.ToInt32(h[h.Length - 1 - i].ToString(), 16);
+            for (int b = 0; b < 4; b++) if ((d >> b & 1) == 1) l.Add(i * 4 + b);
+        }
+        return l.Count > 0 ? string.Join(",", l) : null;
+    }
+
+    /// <summary>--chat-template-file / --chat-template with a Jinja text: Strata reads its template from the tokenizer folder, so a copy of that folder with
+    /// this template is made for this start. A template name of llama.cpp (chatml, ...) has no file here: said in the log, the model's own is used.</summary>
+    private void Plantilla(List<string> hecho, HashSet<string> usadas)
+    {
+        string? txt = null, de = null;
+        if (V("--chat-template-file") is { } f && File.Exists(f)) { txt = File.ReadAllText(f); de = "--chat-template-file " + f; }
+        else if (V("--chat-template") is { } t && t.Contains("{%")) { txt = t; de = "--chat-template (Jinja)"; }
+        else if (V("--chat-template") is { } n) { usadas.Add("--chat-template"); Reg.Motor(Reg.T($"--chat-template {n}: Strata no tiene plantillas por nombre; usa la del modelo", $"--chat-template {n}: Strata has no templates by name; the model's own is used")); return; }
+        if (txt == null) return;
+        usadas.UnionWith(["--chat-template", "--chat-template-file"]);
+        var src = Path.Combine(_dir, "pack", "tokenizer");
+        var dst = Path.Combine(AppContext.BaseDirectory, "registros", "plantilla-" + (uint)txt.GetHashCode());
+        Directory.CreateDirectory(dst);
+        foreach (var x in Directory.GetFiles(src)) File.Copy(x, Path.Combine(dst, Path.GetFileName(x)), true);
+        File.WriteAllText(Path.Combine(dst, "chat_template.jinja"), txt);
+        _tokenizer = dst; hecho.Add(de + " -> " + Reg.T("plantilla de esta sesion", "this start's template"));
+    }
+    private string? _tokenizer;
+
     private static IEnumerable<string> SinOpcion(List<string> l, string o)
     {
         for (int i = 0; i < l.Count; i++)
@@ -248,15 +335,44 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         // CPU, prompt and caches
         // llama.cpp's -t counts every thread; Strata's host thread also works the pool, so the workers are one fewer
         Si(["-t", "--threads"], "--pool-workers", V("-t", "--threads") is { } th && int.TryParse(th, out var nth) && nth > 0 ? Math.Max(1, nth - 1).ToString() : null, Reg.T("+1 hilo principal", "+1 host thread"));
-        Si(["-b", "--batch-size"], "--prefill", V("-b", "--batch-size") is { } b && long.TryParse(b, out var nb) && nb >= 256 ? Math.Min(nb, 32768).ToString() : null);
+        // the prompt is computed in chunks of -ub (llama.cpp's physical batch); without -ub, of -b
+        var pb = V("-ub", "--ubatch-size") != null ? new[] { "-ub", "--ubatch-size" } : ["-b", "--batch-size"];
+        Si(pb, "--prefill", V(pb) is { } b && long.TryParse(b, out var nb) && nb >= 1 ? Math.Clamp(nb, 256, 32768).ToString() : null, Reg.T("de 256 a 32768", "256 to 32768"));
+        // CPU cores of the expert pool: -C mask / -Cr range
+        if (V("-Cr", "--cpu-range") is { } cr2 && Regex.IsMatch(cr2, @"^\d+-\d+$")) Si(["-Cr", "--cpu-range"], "--pool-cores", cr2);
+        else if (V("-C", "--cpu-mask") is { } cm && Mascara(cm) is { } lc) Si(["-C", "--cpu-mask"], "--pool-cores", lc);
+        // how the weights are held: mmap -> the files mapped; mlock -> a page-locked copy (the default: Strata's resident arena)
+        var lm = V("-lm", "--load-mode")?.ToLowerInvariant();
+        if (lm == "mmap") Si(["-lm", "--load-mode"], "--mmap-experts", "");
+        else if (lm == "mlock" || arg.Lista.Any(x => x.Opcion == "--mlock")) Si(lm == "mlock" ? ["-lm", "--load-mode"] : ["--mlock"], "--resident-experts", "");
+        else if (lm != null) usadas.UnionWith(["-lm", "--load-mode"]);
+        usadas.UnionWith(["--mmap", "--no-mmap", "-ub", "--ubatch-size", "-b", "--batch-size"]);
+        Si(["-cms", "--checkpoint-min-step"], "--prompt-cache-every", Num(V("-cms", "--checkpoint-min-step")));
         Si(["-cram", "--cache-ram"], "--conversation-cache-mib", V("-cram", "--cache-ram") is { } cr && long.TryParse(cr, out var ncr) && ncr >= 0 ? ncr.ToString() : null);
         Si(["-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"], "--prompt-cache", Num(V("-ctxcp", "--ctx-checkpoints", "--swa-checkpoints")));
+        if (arg.Lista.Any(x => x.Opcion == "--no-cache-prompt")) Si(["--no-cache-prompt"], "--prompt-cache", "0");     // after -ctxcp: no cache wins
         Si(["-fitt", "--fit-target"], "--vram-reserve-mib", V("-fitt", "--fit-target") is { } ft && long.TryParse(ft.Split(',')[0], out var nft) && nft >= 0 ? nft.ToString() : null);
         // context extension and control vectors: same names in Strata
         foreach (var o in new[] { "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
-                                  "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow", "--control-vector", "--control-vector-scaled" }) Igual(o);
+                                  "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow" }) Igual(o);
+        // control vectors: they can be repeated (each one goes as it is), and the range takes two values
+        foreach (var (o, v) in arg.Lista.Where(x => x.Opcion is "--control-vector" or "--control-vector-scaled" && x.Valor != null))
+        { _dos.AddRange([o, v!]); usadas.Add(o); hecho.Add($"{o} {v}"); }
         int lr = arg.Crudos.LastIndexOf("--control-vector-layer-range");
         if (lr >= 0 && lr + 2 < arg.Crudos.Count) { _dos.AddRange(["--control-vector-layer-range", arg.Crudos[lr + 1], arg.Crudos[lr + 2]]); usadas.Add("--control-vector-layer-range"); hecho.Add("--control-vector-layer-range " + arg.Crudos[lr + 1] + " " + arg.Crudos[lr + 2]); }
+
+        // server settings
+        if (Num(V("--sleep-idle-seconds")) is { } si && double.Parse(si, System.Globalization.CultureInfo.InvariantCulture) > 0)
+        { _cfgCc["idle_unload_s"] = JsonValue.Create(double.Parse(si, System.Globalization.CultureInfo.InvariantCulture)); usadas.Add("--sleep-idle-seconds"); hecho.Add($"--sleep-idle-seconds {si} -> idle_unload_s"); }
+        var ef = V("--reasoning-effort")?.ToLowerInvariant(); var rea = V("-rea", "--reasoning")?.ToLowerInvariant();
+        var nivel = rea == "off" ? "off" : ef switch { "none" or "off" or "minimal" => "off", "low" => "low", "medium" or "high" => "high", "xhigh" or "max" => "xhigh", _ => null };
+        if (nivel != null)
+        {
+            _cfgCc["reasoning_effort"] = nivel; usadas.UnionWith(["--reasoning-effort", "-rea", "--reasoning"]);
+            hecho.Add($"{(rea == "off" ? "--reasoning off" : "--reasoning-effort " + ef)} -> reasoning_effort {nivel}" + (ef == "medium" ? Reg.T(" (Strata no tiene medium)", " (Strata has no medium)") : ""));
+        }
+        else if (rea is "on" or "auto") usadas.UnionWith(["-rea", "--reasoning"]);
+        Plantilla(hecho, usadas);
 
         // any Strata option as --strata-<option> [value]; any key of its server config as --strata-set key=value
         for (int i = 0; i < arg.Crudos.Count; i++)
@@ -279,6 +395,8 @@ public sealed class Strata(Ajustes aj, Argumentos arg)
         }
 
         if (hecho.Count > 0) Reg.Motor(Reg.T("opciones pasadas a Strata: ", "options passed to Strata: ") + string.Join(" · ", hecho));
+        foreach (var o in new[] { "-dev", "--device", "-ts", "--tensor-split", "-mg", "--main-gpu", "-mmdev", "--mmproj-device", "--mmproj-offload", "--no-mmproj-offload", "-s", "--seed",
+                                  "-j", "--json-schema", "-jf", "--json-schema-file", "-l", "--logit-bias" }) usadas.Add(o);
         var sin = arg.Lista.Select(x => x.Opcion).Where(o => !usadas.Contains(o) && !Regex.IsMatch(o, @"^--(no-)?(ui|webui|tools|chat-template|reasoning-format|path$|media-path|mcp|props$|agent)")).Distinct().ToList();
         if (sin.Count > 0) Reg.Motor(Reg.T("sin equivalente en Strata (las decide el): ", "no Strata counterpart (it decides them itself): ") + string.Join(" ", sin));
         return r;

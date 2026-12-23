@@ -6,6 +6,8 @@ namespace MotorDual;
 public sealed class Argumentos
 {
     public List<(string Opcion, string? Valor)> Lista { get; } = [];
+    /// <summary>The command line as it came (for options with two values, such as --control-vector-layer-range).</summary>
+    public List<string> Crudos { get; } = [];
     private readonly Dictionary<string, string> _canon = new(StringComparer.Ordinal);
 
     // the options with a value that matter here, in case --help cannot be read
@@ -16,11 +18,16 @@ public sealed class Argumentos
         ["--frequency-penalty"], ["-n", "--predict", "--n-predict"], ["--reasoning-budget"], ["--chat-template-kwargs"], ["-ctk", "--cache-type-k"],
         ["-md", "--model-draft", "--spec-draft-model"], ["--mmproj-device"], ["--image-max-tokens"], ["-t", "--threads"], ["--api-prefix"], ["-s", "--seed"],
         ["-ngl", "--gpu-layers", "--n-gpu-layers"], ["-ot", "--override-tensor"], ["-dev", "--device"], ["-ts", "--tensor-split"], ["--moe-cache-mib"], ["--spec-type"],
+        ["-ctv", "--cache-type-v"], ["-cram", "--cache-ram"], ["-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"], ["-fitt", "--fit-target"],
+        ["-b", "--batch-size"], ["--spec-draft-p-min", "--draft-p-min"],
+        ["--kv-unified-per-slot"], ["--rope-scaling"], ["--rope-scale"], ["--rope-freq-base"], ["--rope-freq-scale"], ["--yarn-orig-ctx"],
+        ["--yarn-ext-factor"], ["--yarn-attn-factor"], ["--yarn-beta-fast"], ["--yarn-beta-slow"], ["--control-vector"], ["--control-vector-scaled"],
     ];
 
     public Argumentos(IReadOnlyList<string> args, OpcionesLlama ops)
     {
         foreach (var g in Conocidas) foreach (var o in g) _canon[o] = g[^1].StartsWith("--spec-draft") ? "--model-draft" : g.Length > 1 ? g[1] : g[0];
+        Crudos.AddRange(args);
         for (int i = 0; i < args.Count; i++)
         {
             var a = args[i];

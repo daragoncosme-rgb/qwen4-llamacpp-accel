@@ -64,18 +64,39 @@ needed, because the large lookup table (PLE) is read from its second file.
 | llama-server | Strata |
 |---|---|
 | `-m` | the prepared model + the PLE table of the original file |
-| `-c`, `-np` | context per slot = `-c` / `-np`, and parallel slots |
-| `-ctk` | KV type: `q8_0` → int8, `q4_0` → q4_0, `f16` → fp16 |
+| `-c`, `-np` | context per slot = `-c` / `-np`, and parallel slots; `--kv-unified-per-slot N` sets the context per slot |
+| `-ctk`, `-ctv` | `--kv`: `q8_0` → int8, `q4_0` → q4_0, `f16`/`bf16` → fp16, K `q8_0` + V `q4_*` → k8v4 |
+| `--spec-type none` | no drafts at all (`--suffix-draft 0 --lookup-max-t 0`, no MTP) |
+| `--spec-type draft-mtp` | the MTP head, also with several slots (`--batch-mtp`) |
+| `--spec-type ngram-*` | text-match drafts only, no MTP |
+| `--spec-type draft-dflash*` + `-md DIR` | `--draft dflash2 --draft-model DIR --draft-fallback mtp` (DIR: a pack from Strata's `tools/dflash2_pack.py`) |
+| `--spec-draft-n-max N` | `--spec N` (`--draft-cap N` with DFlash2) |
+| `--spec-draft-p-min P` | `--spec-min-p P` (`--draft-conf P` with DFlash2) |
+| `--spec-ngram-mod-n-match`, `--spec-ngram-*-size-n` | `--suffix-draft N` |
+| `--spec-ngram-mod-n-max`, `--spec-ngram-*-size-m` | `--lookup-max-t N` (at most 16) |
+| `--spec-draft-sampling greedy/probabilistic` | `--no-coupled-draft` / `--coupled-draft` |
+| `--spec-draft-vocab-file F` | `--mtp-draft-vocab F` |
+| `-t N` | `--pool-workers N-1` (Strata's host thread also works the CPU expert pool) |
+| `-b N` | `--prefill N` (prompt chunk, 256 to 32768) |
+| `--cache-ram N` | `--conversation-cache-mib N` |
+| `--ctx-checkpoints N` | `--prompt-cache N` |
+| `--fit-target N[,...]` | `--vram-reserve-mib N` (the first value) |
+| `--rope-scaling`, `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`, `--yarn-*` | the same options |
+| `--control-vector`, `--control-vector-scaled`, `--control-vector-layer-range` | the same options |
+| `--strata-<option> [value]` | `--<option> [value]`: any Strata engine option, as it is (llama.cpp never gets it) |
+| `--strata-set key=value` | a key of Strata's server configuration (`value` is JSON, or text), e.g. `--strata-set idle_unload_s=600` |
 | `--mmproj`, `--image-max-tokens` | Strata's image reader (see below) |
-| `--temp`, `--top-k`, `--top-p`, ... | defaults for the requests that do not set them; `top-k` above 64 becomes 64 |
+| `--temp`, `--top-k`, `--top-p`, `--reasoning-budget`, `-n`, ... | defaults for the requests that do not set them; `top-k` above 64 becomes 64 |
 | `--host`, `--port`, `--api-key`, `-a`, `--jinja`, `--tools`, chat template | the same behavior |
-| `-ngl`, `-ts`, `--override-tensor`, `--moe-cache-mib`, `-b`, `-ub`, `-t`, `--spec-*`, ... | ignored: Strata sizes its expert cache itself |
+| `-ngl`, `-ts`, `-sm`, `--device`, `--override-tensor`, `--moe-cache-mib`, `-ub`, `-tb`, `-fa`, ... | ignored: Strata places and sizes everything itself |
 
-* **Drafts.** One slot uses the MTP head (3 tokens, `--spec-min-p 0.5`). Several slots use only text-match drafts: with MTP, four agents
-  were slower in our test (95 against 106 tok/s in total).
-* **Images.** With one slot, the image reader runs on the main card on demand, and the expert cache shrinks while it is needed. With several slots the
-  cache cannot shrink, so the reader stays on a second supported card, or on the CPU if there is none, limited to 512 tokens per image.
-* `StrataArgs` in `motor-dual.json` overrides any Strata option; `StrataEnv` adds environment variables.
+The options that are translated, and those that have no counterpart, are listed in the log at each start
+(`[motor] options passed to Strata: ...` and `[motor] no Strata counterpart: ...`). They also go into the `user_args` of Strata's server, so
+its automatic adjustments do not change them.
+
+* **Drafts.** Without `--spec-type`, one slot uses the MTP head (3 tokens, `--spec-min-p 0.5`) and several slots use only text-match drafts:
+  with MTP, four agents were slower in our test (95 against 106 tok/s in total). `--spec-default` keeps this default.
+* `StrataArgs` in `motor-dual.json` overrides any Strata option computed by the dual engine; the command line wins over it. `StrataEnv` adds environment variables.
 
 **Nothing in the command line should stop the server from starting.** Options that the installed `llama-server` does not know (from its
 own `--help`) are dropped with a log line. If the model is not one that Strata can run, or Strata fails to start, llama.cpp is started instead

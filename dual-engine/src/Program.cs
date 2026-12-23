@@ -66,6 +66,8 @@ List<string> Limpiar(List<string> a)
     var r = new List<string>(); bool saltar = false;
     foreach (var x in a)
     {
+        // --strata-* are Strata's own options (ClusterControl passes them through): llama.cpp never gets them, without a warning
+        if (x.StartsWith("--strata-", StringComparison.Ordinal)) { saltar = true; continue; }
         if (Argumentos.EsOpcion(x) && !ops.Admite(x) && !ops.Admite(x.Split('=')[0])) { saltar = true; Reg.Motor(Reg.T($"este llama-server no conoce {x}: se omite", $"this llama-server does not know {x}: skipped")); continue; }
         if (Argumentos.EsOpcion(x)) saltar = false; else if (saltar) continue;
         r.Add(x);

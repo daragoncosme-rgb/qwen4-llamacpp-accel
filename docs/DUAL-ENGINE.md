@@ -47,7 +47,8 @@ Windows x64, .NET 8 SDK, an NVIDIA card with at least 6 GB that Strata supports 
 20xx and later).
 
 1. Install Strata following its own instructions, and have a `llama-server.exe` (build this repository or download a release).
-2. Build the dual engine:
+2. Build the dual engine, or unzip the ready build [`dual-engine/release/dual-engine-windows-x64.zip`](../dual-engine/release) (needs the
+   .NET 8 ASP.NET Core runtime) and go to step 3:
    ```powershell
    dotnet publish dual-engine\src -c Release -o C:\dual-engine
    copy dual-engine\motor-dual.example.json C:\dual-engine\motor-dual.json

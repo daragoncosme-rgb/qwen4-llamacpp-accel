@@ -12,6 +12,8 @@ This repository contains:
   weight-prefetch tools ([docs/PATCHES.md](docs/PATCHES.md));
 * **scripts** to fetch llama.cpp, apply the patches and build it for **CUDA**, **Vulkan** or **CUDA + Vulkan** on
   Windows and Linux ([scripts/](scripts));
+* **a dual engine for Windows**: one `llama-server.exe` that starts llama.cpp or [Strata](https://github.com/Niko1221/Strata) with the same
+  command line and the same API ([docs/DUAL-ENGINE.md](docs/DUAL-ENGINE.md));
 * **the tuning guide**: every setting we changed, why it matters and what it gave, with the measurements
   ([docs/TUNING.md](docs/TUNING.md));
 * **benchmark scripts** for one chat and for several agents at once, and a tool that chooses which MoE layers to keep in RAM
@@ -33,6 +35,23 @@ Context 38,928 tokens, KV cache q8_0.
 | All experts on GPU, RTX 3060 first, `-ts 90,10`, MTP n-max 2 | Vulkan | 18.8 | 327 | 18.9 |
 | RTX 3060 alone, `-ncmoe 6`, no MTP | CUDA | 51.8 | 1081 | 51.3 |
 | **RTX 3060 + MTP head on a GTX 1650**, `-ncmoe 7`, n-max 2 | **CUDA** | **59.4** | **984** | **62.2** |
+
+### Update (23 December 2026): two engines behind one `llama-server.exe`
+
+[Strata](https://github.com/Niko1221/Strata) is an MIT engine written for this model, and it is faster than our patched llama.cpp on this PC.
+The [dual engine](docs/DUAL-ENGINE.md) starts either of them from a normal `llama-server` command line and answers in llama.cpp's format, so
+existing programs keep working. Same model file, same tasks, 230K of context in total, single runs:
+
+| | llama.cpp + our patches | Strata, through the dual engine |
+|---|---|---|
+| 1 agent, new code | 63–70 tok/s | **213 tok/s** |
+| 1 agent, editing a large file | 166 tok/s | **203 tok/s** |
+| 4 agents, new code, total | 77–83 tok/s | **115 tok/s** |
+| 4 agents, editing, total | 94 tok/s | **117 tok/s** |
+| Prompts | 530–1,100 tok/s | **1,250–2,260 tok/s** (188K tokens: 1,902) |
+
+The 213 tok/s come from answers that repeat much of the prompt; another run of that task gave 136. llama.cpp is still needed for other models and for
+what Strata does not do ([limits](docs/DUAL-ENGINE.md#limits)).
 
 ### Update (22 December 2026): four agents at once, 230K context, image projector loaded
 
@@ -166,5 +185,6 @@ Add `--edit` to measure the editing of large files, or `--images` for images.
 ## Credits and license
 
 * [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors (MIT).
-* Patches, scripts and documentation: **Claude (Anthropic)**, directed and tested by **David Aragón Cosme**.
+* [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (MIT): the second engine of the dual engine. Not included here.
+* Patches, dual engine, scripts and documentation: **Claude (Anthropic)**, directed and tested by **David Aragón Cosme**.
 * License: MIT (see [LICENSE](LICENSE)).

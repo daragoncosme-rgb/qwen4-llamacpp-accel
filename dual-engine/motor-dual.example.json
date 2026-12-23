@@ -1,0 +1,10 @@
+{
+  // Folders of the two engines. To update one of them, change its folder here.
+  "LlamaDir": "C:\\llama.cpp\\bin",                  // the original llama-server.exe
+  "StrataControl": "C:\\Strata\\app\\control",      // the Strata folder with serve\server.py and python\python.exe
+  "StrataEngine": "C:\\Strata\\engine",               // the folder with strata.exe and strata-vision.exe
+  // Where prepared models are kept (about 15 GB each); the first folder with enough space is used. Prefer an SSD.
+  "Cache": [ "C:\\strata-models" ],
+  "FallbackToLlama": true,                           // use llama.cpp if Strata cannot run the model
+  "Language": "en"                                   // language of the messages: "en" or "es"
+}

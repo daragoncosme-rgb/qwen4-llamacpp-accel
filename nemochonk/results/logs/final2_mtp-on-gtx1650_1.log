@@ -1,0 +1,50 @@
+ncx_09.exe spec --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf --prompts prompts.json --gen 128 --ctx 245760 --max-prompts 4 --cpu-experts 6 --kv q8_0 --dmtp5 mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --dmtp5-device 1
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=245760, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 21.70 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH NVIDIA GeForce RTX 3060: sm_86, 28 SMs, L2 2 MiB, VRAM 12.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.69 + state 0.04 (kv_max 1.46 elastic) + scratch 1.29 + experts 6.56 (pool 3672) = 11.39 GiB of budget 11.76 GiB
+[ncx] trunk uploaded: 2.84 GiB in 2.2s
+[ncx] host link 17.5 GB/s (pinned H2D): CPU experts explicit (6 threads)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] pinned RAM tier: 14.00 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 10.50 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 7.87 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 5.90 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 3528 exact-size hot slots + 128 scratch x 1.83 MiB (5.53 GiB VRAM, elastic VMM), pinned RAM 0.00 GiB, pageable RAM 21.65 GiB, seeded 3528 hot experts in 31.3s
+[ncx] READY: trunk 2.84 GiB + experts 5.53 GiB (pool) + state 0.03 GiB; GPU used 10.82 GiB of 12.00 GiB (plan 11.39 GiB, delta -582 MiB); load 33.6s
+[ncx] GGUF opened: 41 blocks (1 MoE x 512 experts = 1.59 GiB packed experts, routing prior: uniform fallback)
+[ncx] DMTP-5 loaded: 512/512 experts (1632.0 MiB, top_k=10, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (0 GDP layers, 0.0 MiB), total delta 1776.0 MiB (1.734 GiB) in 2.2s
+[ncx] MTP drafter on device 1 (NVIDIA GeForce GTX 1650): 3.15 of 4.00 GiB used
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.87 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+
+GEN csharp prefill 46 tok 0.837s | decode 128 tok 2.610s (48.66 tok/s) : plain
+MTP csharp prefill 46 tok 0.457s | decode 128 tok 2.473s (51.36 tok/s)
+SPEC csharp             plain 128 tok 3.447s (37.1 t/s) | dmtp5 128 tok 2.930s (43.7 t/s) | same prefix 41/128 | cycles 87 drafted 87 accepted 40 tau 1.46
+GEN explica prefill 45 tok 0.514s | decode 128 tok 2.535s (50.09 tok/s) : plain
+MTP explica prefill 45 tok 0.450s | decode 128 tok 2.556s (49.69 tok/s)
+SPEC explica            plain 128 tok 3.050s (42.0 t/s) | dmtp5 128 tok 3.006s (42.6 t/s) | same prefix 64/128 | cycles 87 drafted 87 accepted 40 tau 1.46
+GEN razona prefill 71 tok 0.661s | decode 128 tok 2.608s (48.71 tok/s) : plain
+MTP razona prefill 71 tok 0.544s | decode 128 tok 2.162s (58.74 tok/s)
+SPEC razona             plain 128 tok 3.269s (39.2 t/s) | dmtp5 128 tok 2.706s (47.3 t/s) | same prefix 128/128 | cycles 75 drafted 75 accepted 53 tau 1.71
+GEN refactor prefill 66 tok 0.753s | decode 128 tok 2.696s (47.11 tok/s) : plain
+MTP refactor prefill 66 tok 0.581s | decode 128 tok 2.415s (52.59 tok/s)
+SPEC refactor           plain 128 tok 3.448s (37.1 t/s) | dmtp5 128 tok 2.996s (42.7 t/s) | same prefix 77/128 | cycles 81 drafted 81 accepted 46 tau 1.57
+SPEC phases of the last prompt: draft 3.2 ms, verify 26.3 ms, post 0.3 ms per cycle (81 cycles)
+SPEC TOTAL plain 38.7 tok/s, dmtp5 44.0 tok/s (x1.14), prefix agreement 60.5%

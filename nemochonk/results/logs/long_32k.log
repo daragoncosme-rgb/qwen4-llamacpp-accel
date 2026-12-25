@@ -1,0 +1,31 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=245760, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 21.70 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH NVIDIA GeForce RTX 3060: sm_86, 28 SMs, L2 2 MiB, VRAM 12.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.69 + state 0.03 (kv_max 1.46 elastic) + scratch 1.29 + experts 6.59 (pool 3694) = 11.39 GiB of budget 11.76 GiB
+[ncx] trunk uploaded: 2.84 GiB in 1.9s
+[ncx] host link 24.4 GB/s (pinned H2D): CPU experts explicit (6 threads)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] pinned RAM tier: 14.00 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 10.50 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 7.87 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 5.90 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 3554 exact-size hot slots + 128 scratch x 1.83 MiB (5.56 GiB VRAM, elastic VMM), pinned RAM 0.00 GiB, pageable RAM 21.70 GiB, seeded 3554 hot experts in 30.2s
+[ncx] READY: trunk 2.84 GiB + experts 5.56 GiB (pool) + state 0.03 GiB; GPU used 10.85 GiB of 12.00 GiB (plan 11.39 GiB, delta -549 MiB); load 32.1s
+[long] start at pos 0: KV mapped 0.000 GiB (elastic on), device used 10.85 GiB of 12.00 GiB
+[kv] pos 2048: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.90 GiB
+[long] prefill to 2048: 2048 tokens in 3.2s = 645.6 tok/s
+[long] after prefill at pos 2048: KV mapped 0.047 GiB (elastic on), device used 10.90 GiB of 12.00 GiB
+[long] decode 64 tokens at depth 2112: 45.39 tok/s
+[long] prefill to 8192: 6080 tokens in 8.3s = 735.6 tok/s
+[long] after prefill at pos 8192: KV mapped 0.109 GiB (elastic on), device used 10.97 GiB of 12.00 GiB
+[long] decode 64 tokens at depth 8256: 43.63 tok/s
+[kv] pos 24640: mapped 0.234 GiB of 1.47 GiB reserved; device used 11.09 GiB
+[long] prefill to 32768: 24512 tokens in 33.5s = 732.4 tok/s
+[long] after prefill at pos 32768: KV mapped 0.234 GiB (elastic on), device used 11.09 GiB of 12.00 GiB
+[long] decode 64 tokens at depth 32832: 44.40 tok/s
+[kv] reset: unmapped 0.234 GiB (mapped now 0.000 GiB); device used 10.86 GiB
+[long] after reset at pos 0: KV mapped 0.000 GiB (elastic on), device used 10.86 GiB of 12.00 GiB
+[{"ctx":2048,"prefill_segment_tokens":2048,"prefill_s":3.2,"prefill_tok_s":645.6,"decode_tok_s":45.39,"kv_mapped_gib":0.047,"device_used_gib":10.90},{"ctx":8192,"prefill_segment_tokens":6080,"prefill_s":8.3,"prefill_tok_s":735.6,"decode_tok_s":43.63,"kv_mapped_gib":0.141,"device_used_gib":11.00},{"ctx":32768,"prefill_segment_tokens":24512,"prefill_s":33.5,"prefill_tok_s":732.4,"decode_tok_s":44.40,"kv_mapped_gib":0.234,"device_used_gib":11.09}]

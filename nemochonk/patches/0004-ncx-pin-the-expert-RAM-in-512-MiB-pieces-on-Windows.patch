@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Claude=20=28directed=20by=20David=20Arag=C3=B3n=20Cosme=29?=
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:45:31 +0100
+Subject: [PATCH 4/7] ncx: pin the expert RAM in 512 MiB pieces on Windows
+
+Windows refuses one large pinned block but accepts the same total in pieces.
+---
+ engine/src/nemochonk/ncx/ncx_main.cu | 53 ++++++++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 999271f39..00585952e 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -355,6 +355,7 @@ struct Tier {
+     std::vector<uint64_t> last;   // slot -> last use clock
+     uint64_t clock = 1;
+     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
++    bool pin_pieces = false;      // h_pin is registered in pieces: DMA copies only, no single device mapping
+     uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
+     bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
+     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
+@@ -3009,7 +3010,48 @@ void Engine::setup_experts() {
+             std::vector<int> pinned;
+             std::vector<int64_t> offsets;
+             uint64_t off = 0;
+-            for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
++            uint64_t pin_reg = 0;  // > 0: `pin` is VirtualAlloc memory registered in PIN_CH pieces (this many bytes)
++#if defined(_WIN32) && !defined(STRATA_USE_HIP)
++            // Windows refuses one large pinned block (seen on a 32 GB PC: 5.9 GiB fails with 25 GiB free) but accepts the same total in
++            // 512 MiB pieces. One contiguous range is reserved and registered piece by piece; no expert crosses a piece, and the guard
++            // gap keeps two experts of different pieces from being merged into one copy. NCX_PIN_CHUNKED=0 turns this off.
++            constexpr uint64_t PIN_CH = 512ull << 20, PIN_GUARD = 4096;
++            const char* pce = std::getenv("NCX_PIN_CHUNKED");
++            if (!(pce && std::atoi(pce) == 0) && budget >= (1ull << 30)) {
++                offsets.assign(total_experts, -1);
++                for (int g : ram_order) {
++                    const uint64_t b = pack.experts[(size_t)g].bytes;
++                    uint64_t o = off;
++                    if (o % PIN_CH + b + PIN_GUARD > PIN_CH) o = (o / PIN_CH + 1) * PIN_CH;
++                    if (o + b > budget) break;
++                    offsets[(size_t)g] = (int64_t)o;
++                    off = o + b;
++                    pinned.push_back(g);
++                }
++                const uint64_t total = (off + PIN_CH - 1) / PIN_CH * PIN_CH;
++                uint8_t* va = total ? (uint8_t*)::VirtualAlloc(nullptr, (SIZE_T)total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
++                if (va) {
++                    uint64_t reg = 0;
++                    while (reg < total && cudaHostRegister(va + reg, (size_t)PIN_CH, cudaHostRegisterDefault) == cudaSuccess) reg += PIN_CH;
++                    (void)cudaGetLastError();
++                    if (reg == 0) {
++                        ::VirtualFree(va, 0, MEM_RELEASE);
++                    } else {
++                        if (reg < total) ::VirtualFree(va + reg, (SIZE_T)(total - reg), MEM_DECOMMIT);
++                        size_t keep = 0;
++                        while (keep < pinned.size() && (uint64_t)offsets[(size_t)pinned[keep]] < reg) ++keep;
++                        for (size_t i = keep; i < pinned.size(); ++i) offsets[(size_t)pinned[i]] = -1;
++                        pinned.resize(keep);
++                        const int lg = pinned.back();
++                        off = (uint64_t)offsets[(size_t)lg] + pack.experts[(size_t)lg].bytes;
++                        pin = va;
++                        pin_reg = reg;
++                        std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB in 512 MiB pieces\n", reg / 1073741824.0);
++                    }
++                }
++            }
++#endif
++            for (int attempt = 0; !pin && attempt < 4 && budget >= (1ull << 30); ++attempt) {
+                 offsets.assign(total_experts, -1);
+                 pinned.clear();
+                 off = 0;
+@@ -3053,10 +3095,17 @@ void Engine::setup_experts() {
+                     });
+                 for (auto& x : th) x.join();
+                 if (!read_ok.load()) {
++#if defined(_WIN32) && !defined(STRATA_USE_HIP)
++                    if (pin_reg) {
++                        for (uint64_t o = 0; o < pin_reg; o += PIN_CH) (void)cudaHostUnregister(pin + o);
++                        ::VirtualFree(pin, 0, MEM_RELEASE);
++                    } else
++#endif
+                     (void)cudaFreeHost(pin);
+                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
+                 } else {
+                     tier.h_pin = pin;
++                    tier.pin_pieces = pin_reg > 0;
+                     tier.pin_off.swap(offsets);
+                     tier.pin_bytes = off;
+                     tier.d_pin_dev = nullptr;
+@@ -4073,7 +4122,7 @@ void Engine::expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream
+     if (kcopy && (bytes & 15u) == 0u) {
+         const uint8_t* hbase = nullptr;
+         const uint8_t** dbase = nullptr;
+-        if (tier.h_pin && src >= tier.h_pin && src < tier.h_pin + tier.pin_bytes) {
++        if (tier.h_pin && !tier.pin_pieces && src >= tier.h_pin && src < tier.h_pin + tier.pin_bytes) {
+             hbase = tier.h_pin;
+             dbase = &d_pin_base;
+         } else if (tier.h_stage && src >= tier.h_stage && src < tier.h_stage + Tier::NSTAGE * tier.slot_bytes) {
+-- 
+2.43.0
+

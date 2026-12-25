@@ -1,0 +1,40 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=245760, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 21.70 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH NVIDIA GeForce RTX 3060: sm_86, 28 SMs, L2 2 MiB, VRAM 12.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.69 + state 0.04 (kv_max 1.46 elastic) + scratch 1.29 + experts 6.56 (pool 3672) = 11.39 GiB of budget 11.76 GiB
+[ncx] trunk uploaded: 2.84 GiB in 2.6s
+[ncx] host link 17.4 GB/s (pinned H2D): CPU experts explicit (6 threads)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] pinned RAM tier: 14.00 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 10.50 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 7.87 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 5.90 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 3528 exact-size hot slots + 128 scratch x 1.83 MiB (5.53 GiB VRAM, elastic VMM), pinned RAM 0.00 GiB, pageable RAM 21.25 GiB, seeded 3528 hot experts in 31.9s
+[ncx] READY: trunk 2.84 GiB + experts 5.53 GiB (pool) + state 0.03 GiB; GPU used 10.84 GiB of 12.00 GiB (plan 11.39 GiB, delta -560 MiB); load 34.5s
+[ncx] GGUF opened: 41 blocks (1 MoE x 512 experts = 1.59 GiB packed experts, routing prior: uniform fallback)
+[ncx] DMTP-5 loaded: 512/512 experts (1632.0 MiB, top_k=10, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (0 GDP layers, 0.0 MiB), total delta 1776.0 MiB (1.734 GiB) in 2.2s
+[ncx] MTP drafter on device 1 (NVIDIA GeForce GTX 1650): 3.15 of 4.00 GiB used
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.91 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.87 GiB
+SPEC csharp             plain 256 tok 6.323s (40.5 t/s) | dmtp5 256 tok 5.809s (44.1 t/s) | same prefix 41/256 | cycles 171 drafted 171 accepted 85 tau 1.50
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.86 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.91 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.88 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.92 GiB
+SPEC explica            plain 256 tok 6.300s (40.6 t/s) | dmtp5 256 tok 5.478s (46.7 t/s) | same prefix 54/256 | cycles 166 drafted 166 accepted 89 tau 1.54
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.84 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.89 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.85 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.89 GiB
+SPEC razona             plain 256 tok 6.066s (42.2 t/s) | dmtp5 256 tok 5.204s (49.2 t/s) | same prefix 256/256 | cycles 155 drafted 155 accepted 100 tau 1.65
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.84 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.89 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.85 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.89 GiB
+SPEC refactor           plain 256 tok 6.259s (40.9 t/s) | dmtp5 256 tok 5.707s (44.9 t/s) | same prefix 103/256 | cycles 170 drafted 170 accepted 86 tau 1.51
+SPEC phases of the last prompt: draft 2.8 ms, verify 26.9 ms, post 0.2 ms per cycle (170 cycles)
+SPEC TOTAL plain 41.0 tok/s, dmtp5 46.1 tok/s (x1.12), prefix agreement 44.3%

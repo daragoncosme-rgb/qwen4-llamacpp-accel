@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Claude=20=28directed=20by=20David=20Arag=C3=B3n=20Cosme=29?=
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:45:30 +0100
+Subject: [PATCH 2/7] ncx: use the SIMD kernel of IQ1_S (code 31) in the CPU
+ expert pool
+
+The AVX2 and AVX-512 IQ kernels already handle code 31, but the dispatch started at 32, so IQ1_S experts
+took the scalar path. 34.9 -> 47.2 tok/s with 6 CPU threads on an i5-12400F.
+---
+ engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp   | 4 ++--
+ engine/src/nemochonk/ncx/ncx_cpu_expert_avx512.cpp | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
+index 8c7383d04..a9b69fb24 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
+@@ -166,7 +166,7 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
+         if (i < nrows) rows_s3_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
+         return;
+     }
+-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
++    if (code >= 31 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+         rows_dot_iq_avx2(code, base, K, r0, nrows, x, out);
+         return;
+     }
+@@ -358,7 +358,7 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
+ 
+ void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                      const float* const* xs, int M, float* const* outs) {
+-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
++    if (code >= 31 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+         rows_dot_iq_m_avx2(code, base, K, r0, nrows, xs, M, outs);
+         return;
+     }
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx512.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx512.cpp
+index 31a17c523..54df20cd4 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_avx512.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_avx512.cpp
+@@ -138,7 +138,7 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
+         }
+         return;
+     }
+-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
++    if (code >= 31 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+         rows_dot_iq_avx512(code, base, K, r0, nrows, x, out);
+         return;
+     }
+@@ -339,7 +339,7 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
+ 
+ void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                        const float* const* xs, int M, float* const* outs) {
+-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
++    if (code >= 31 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+         rows_dot_iq_m_avx512(code, base, K, r0, nrows, xs, M, outs);
+         return;
+     }
+-- 
+2.43.0
+

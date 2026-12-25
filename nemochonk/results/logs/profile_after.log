@@ -1,0 +1,64 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=245760, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 21.70 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH NVIDIA GeForce RTX 3060: sm_86, 28 SMs, L2 2 MiB, VRAM 12.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.69 + state 0.03 (kv_max 1.46 elastic) + scratch 1.29 + experts 6.59 (pool 3694) = 11.39 GiB of budget 11.76 GiB
+[ncx] trunk uploaded: 2.84 GiB in 5.7s
+[ncx] host link 17.3 GB/s (pinned H2D): CPU experts explicit (6 threads)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] pinned RAM tier: 14.00 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 10.50 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 7.87 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: 5.90 GiB allocation failed (out of memory); backing off
+[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 3554 exact-size hot slots + 128 scratch x 1.83 MiB (5.56 GiB VRAM, elastic VMM), pinned RAM 0.00 GiB, pageable RAM 21.47 GiB, seeded 3554 hot experts in 31.2s
+[ncx] READY: trunk 2.84 GiB + experts 5.56 GiB (pool) + state 0.03 GiB; GPU used 10.89 GiB of 12.00 GiB (plan 11.39 GiB, delta -506 MiB); load 36.9s
+[kv] pos 512: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.94 GiB
+[bench] prefill 512 tokens: 1.81s = 282.8 tok/s
+[prof] prefill 512 tokens (per token):
+[prof] g_pre             0.060 ms/token ( 1.7%)
+[prof] g_in              0.476 ms/token (13.5%)
+[prof] g_conv            0.013 ms/token ( 0.4%)
+[prof] g_scan            0.095 ms/token ( 2.7%)
+[prof] g_fast_pp         0.002 ms/token ( 0.1%)
+[prof] mixer_gdp         0.026 ms/token ( 0.7%)
+[prof] ffn_dense         0.022 ms/token ( 0.6%)
+[prof] other             0.000 ms/token ( 0.0%)
+[prof] pre               0.000 ms/token ( 0.0%)
+[prof] moe_router        0.062 ms/token ( 1.8%)
+[prof] dsa_idx           0.018 ms/token ( 0.5%)
+[prof] dsa_mqa           0.030 ms/token ( 0.8%)
+[prof] mixer_dsa         0.013 ms/token ( 0.4%)
+[prof] x_w1              2.317 ms/token (65.8%)
+[prof] x_w2              0.369 ms/token (10.5%)
+[prof] x_combine         0.007 ms/token ( 0.2%)
+[prof] moe_experts       0.000 ms/token ( 0.0%)
+[prof] moe_norm_up       0.004 ms/token ( 0.1%)
+[prof] ffn_moe_rest      0.008 ms/token ( 0.2%)
+[prof] lastnorm          0.000 ms/token ( 0.0%)
+[prof] total GPU-timed 3.524 ms/token
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.86 GiB
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.91 GiB
+[prof] g_pre             0.258 ms/token ( 1.3%)
+[prof] g_in              5.588 ms/token (27.7%)
+[prof] g_fused           0.421 ms/token ( 2.1%)
+[prof] mixer_gdp         0.931 ms/token ( 4.6%)
+[prof] ffn_dense         0.744 ms/token ( 3.7%)
+[prof] other             0.058 ms/token ( 0.3%)
+[prof] pre               0.063 ms/token ( 0.3%)
+[prof] moe_router        0.904 ms/token ( 4.5%)
+[prof] x_w1              3.105 ms/token (15.4%)
+[prof] x_w2              1.150 ms/token ( 5.7%)
+[prof] dsa_idx           0.574 ms/token ( 2.8%)
+[prof] dsa_mqa           0.114 ms/token ( 0.6%)
+[prof] mixer_dsa         0.569 ms/token ( 2.8%)
+[prof] x_combine         4.730 ms/token (23.4%)
+[prof] moe_experts       0.064 ms/token ( 0.3%)
+[prof] moe_norm_up       0.743 ms/token ( 3.7%)
+[prof] ffn_moe_rest      0.182 ms/token ( 0.9%)
+[prof] lastnorm          0.005 ms/token ( 0.0%)
+[prof] total GPU-timed 20.203 ms/token
+[prof] pool layer step: D2H + sync wait for the router 166.1 us, host work after the sync 148.1 us (3584 steps)
+[bench] decode 128 tokens: 2.83s = 45.15 tok/s (expert hit rate 0.816, fetched 3.89 GiB, SSD reads 0)
+{"prefill_tok_s":{"512":282.8},"decode_tok_s":45.15,"decode_tokens":128,"vram_used_gib":10.91,"ram_used_gib":0.00,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.8157,"expert_mode":"pool","expert_bytes_fetched_decode_gib":3.891,"max_ctx":245760,"tmax":2048}

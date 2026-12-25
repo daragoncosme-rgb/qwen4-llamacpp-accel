@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Claude=20=28directed=20by=20David=20Arag=C3=B3n=20Cosme=29?=
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:45:30 +0100
+Subject: [PATCH 1/7] ncx: read Q5_K and Q6_K trunk tensors from GGUF
+
+The UD-IQ2_XXS file of NemoChonk-Nano-95B stores output.weight as Q5_K; the engine stopped with
+"unsupported gguf dtype 13". Adds both decoders to the CUDA trunk codec and a parity test.
+---
+ engine/src/nemochonk/nc_unit_test.cpp     | 33 ++++++++
+ engine/src/nemochonk/ncx/ncx_iq_codec.cuh | 96 ++++++++++++++++++++++-
+ engine/src/nemochonk/ncx/ncx_iq_trunk.cuh | 10 ++-
+ engine/src/nemochonk/ncx/ncx_kernels.cu   | 16 ++++
+ engine/src/nemochonk/ncx/ncx_pack.cpp     | 15 ++++
+ engine/src/nemochonk/ncx/ncx_pack.hpp     |  5 +-
+ 6 files changed, 169 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
+index ed0bc7f6d..724244c2b 100644
+--- a/engine/src/nemochonk/nc_unit_test.cpp
++++ b/engine/src/nemochonk/nc_unit_test.cpp
+@@ -3154,6 +3154,38 @@ static bool test_iq1s_codec_parity() {
+     return ok;
+ }
+ 
++// Q5_K / Q6_K (GGUF 13 / 14) in the ncx codec: random blocks against the independent nc_dq reference decoder.
++static bool test_q5k_q6k_codec_parity() {
++    bool ok = ncx::is_gguf_iq_code(ncx::DC_Q5_K) && ncx::is_gguf_iq_code(ncx::DC_Q6_K) &&
++              ncx::iq_sb_bytes(ncx::DC_Q5_K) == 176 && ncx::iq_sb_bytes(ncx::DC_Q6_K) == 210;
++    double max_err = 0.0;
++#if !defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++    std::mt19937 rng(0x5a6b5a6bu);
++    for (int trial = 0; trial < 64; ++trial) {
++        for (const int code : {static_cast<int>(ncx::DC_Q5_K), static_cast<int>(ncx::DC_Q6_K)}) {
++            uint8_t sb[210];
++            for (auto& b : sb) b = static_cast<uint8_t>(rng() & 0xFFu);
++            float ref[256];
++            if (code == ncx::DC_Q5_K) {
++                sb[0] = 0x00; sb[1] = 0x14; sb[2] = 0x00; sb[3] = 0x18;  // finite fp16 d, dmin
++                nc_dq::dequant_q5_k_block(sb, ref);
++            } else {
++                sb[208] = 0x00; sb[209] = 0x14;
++                nc_dq::dequant_q6_k_block(sb, ref);
++            }
++            for (int t = 0; t < 256; ++t) {  // one-hot activations: every weight is checked on its own
++                float x[256] = {};
++                x[t] = 1.0f;
++                max_err = std::max(max_err, std::fabs(static_cast<double>(ncx::iq_dot_sb_host(code, sb, x)) - static_cast<double>(ref[t])));
++            }
++        }
++    }
++    ok &= (max_err < 1e-6);
++#endif
++    std::printf("[%s] Q5_K / Q6_K ncx codec parity: max_err=%.3g\n", ok ? "PASS/CHECK" : "FAIL", max_err);
++    return ok;
++}
++
+ int main() {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+     bool ok = true;
+@@ -3204,6 +3236,7 @@ int main() {
+     ok &= test_random_default_seed();
+     ok &= test_ncx_tmax_clamp_11238();
+     ok &= test_iq1s_codec_parity();
++    ok &= test_q5k_q6k_codec_parity();
+     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
+     return ok ? 0 : 1;
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+index 3a9987a49..4147cbdc5 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+@@ -40,6 +40,8 @@ enum : int {
+     DC_R4_IQ1_32    = 44,  // 256 elems, 144 B lossless R4 repack (IQ1_S, 8x32)
+     DC_R4_IQ2_16    = 45,  // 256 elems, 144 B lossless R4 repack (IQ2_XS/S, 16x16)
+     DC_R4_IQ1_16    = 46,  // 256 elems, 144 B lossless R4 repack (IQ1_M, 16x16)
++    DC_Q5_K         = 47,  // 256 elems, 176 B (GGUF 13), trunk tensors only
++    DC_Q6_K         = 48,  // 256 elems, 210 B (GGUF 14), trunk tensors only
+ };
+ 
+ #if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+@@ -53,7 +55,7 @@ NCX_HD_INLINE bool is_r4_iq_code(int code) {
+ }
+ 
+ NCX_HD_INLINE bool is_gguf_iq_code(int code) {
+-    return code >= DC_IQ1_S && code <= DC_R4_IQ1_16;
++    return code >= DC_IQ1_S && code <= DC_Q6_K;
+ }
+ 
+ NCX_HD_INLINE int iq_sb_bytes(int code) {
+@@ -67,6 +69,8 @@ NCX_HD_INLINE int iq_sb_bytes(int code) {
+         case DC_IQ3_S:   return 110;
+         case DC_IQ4_XS:  return 136;
+         case DC_Q4_K:    return 144;
++        case DC_Q5_K:    return 176;
++        case DC_Q6_K:    return 210;
+         case DC_Q8_0:    return 272;  // 8 x 34 B (8 blocks of 32 = 256 elems)
+         case DC_R4_IQ3S_32:
+         case DC_R4_IQ3XXS_32:
+@@ -132,6 +136,21 @@ __device__ __forceinline__ void iq_k4_sc_min(int j, const uint8_t* sc12, uint8_t
+     }
+ }
+ 
++// Q5_K: 32 bytes qh at +16 (bit ib of byte p = 5th bit of element p of sub-block ib), nibbles at +48.
++// Q6_K: ql[128], qh[64], int8 scale[16] at +192 (one per 16 elements), fp16 d at +208; value = d * scale * (q - 32).
++__device__ __forceinline__ uint32_t iq_q5k_word(const uint8_t* sb, int ib, int pos) {
++    const uint32_t lo = iq_rd32(sb + 48 + ((ib >> 1) << 5) + pos);
++    const uint32_t hb = iq_rd32(sb + 16 + pos);
++    return ((lo >> (4 * (ib & 1))) & 0x0F0F0F0Fu) | (((hb >> ib) & 0x01010101u) << 4);
++}
++__device__ __forceinline__ uint32_t iq_q6k_word(const uint8_t* sb, int ib, int pos) {
++    const int k = ib & 3, half = (ib >> 2);
++    const uint32_t lo = iq_rd32(sb + (half << 6) + ((k & 1) << 5) + pos);
++    const uint32_t hb = iq_rd32(sb + 128 + (half << 5) + pos);
++    const uint32_t q = ((lo >> (4 * (k >> 1))) & 0x0F0F0F0Fu) | (((hb >> (2 * k)) & 0x03030303u) << 4);
++    return ((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u;  // q - 32 per byte, no borrow across bytes
++}
++
+ // Decode element t (0..255) of one 256-weight GGUF block on device
+ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int t) {
+     const int ib = t >> 5;       // 0..7 (32-weight group)
+@@ -243,6 +262,19 @@ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int
+             const uint32_t nib = (ib & 1) ? static_cast<uint32_t>(byte >> 4) : static_cast<uint32_t>(byte & 0x0Fu);
+             return d * static_cast<float>(sc) * static_cast<float>(nib) - dmin * static_cast<float>(mn);
+         }
++        case DC_Q5_K: {
++            const float d = iq_fp16(iq_rd16(sb));
++            const float dmin = iq_fp16(iq_rd16(sb + 2));
++            uint8_t sc = 0, mn = 0;
++            iq_k4_sc_min(ib, sb + 4, sc, mn);
++            const uint32_t w = iq_q5k_word(sb, ib, (t & 31) & ~3);
++            return d * static_cast<float>(sc) * static_cast<float>((w >> (8 * (t & 3))) & 0xFFu) - dmin * static_cast<float>(mn);
++        }
++        case DC_Q6_K: {
++            const float d = iq_fp16(iq_rd16(sb + 208));
++            const uint32_t w = iq_q6k_word(sb, ib, (t & 31) & ~3);
++            return d * static_cast<float>(static_cast<int8_t>(sb[192 + (t >> 4)])) * static_cast<float>(static_cast<int8_t>((w >> (8 * (t & 3))) & 0xFFu));
++        }
+         case DC_Q8_0: {
+             const uint8_t* blk = sb + ib * 34;
+             const float d = iq_fp16(iq_rd16(blk));
+@@ -509,6 +541,19 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
+         const uint32_t u1 = iq_rd32(qs + 4);
+         out.w0 = static_cast<int>((ib & 1) ? ((u0 >> 4) & 0x0F0F0F0Fu) : (u0 & 0x0F0F0F0Fu));
+         out.w1 = static_cast<int>((ib & 1) ? ((u1 >> 4) & 0x0F0F0F0Fu) : (u1 & 0x0F0F0F0Fu));
++    } else if constexpr (CODE == DC_Q5_K) {
++        const float d = iq_fp16(iq_rd16(sb));
++        const float dmin = iq_fp16(iq_rd16(sb + 2));
++        uint8_t sc = 0, mn = 0;
++        iq_k4_sc_min(ib, sb + 4, sc, mn);
++        out.s0 = d * static_cast<float>(sc);
++        out.s1 = (sub == 0) ? (dmin * static_cast<float>(mn)) : 0.0f;
++        out.w0 = static_cast<int>(iq_q5k_word(sb, ib, sub * 8));
++        out.w1 = static_cast<int>(iq_q5k_word(sb, ib, sub * 8 + 4));
++    } else if constexpr (CODE == DC_Q6_K) {
++        out.s0 = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(sb[192 + 2 * ib + (sub >> 1)]));
++        out.w0 = static_cast<int>(iq_q6k_word(sb, ib, sub * 8));
++        out.w1 = static_cast<int>(iq_q6k_word(sb, ib, sub * 8 + 4));
+     } else if constexpr (CODE == DC_Q8_0) {
+         const uint8_t* blk = sb + ib * 34;
+         out.s0 = iq_fp16(iq_rd16(blk));
+@@ -553,7 +598,7 @@ __device__ __forceinline__ float iq_lane_dot_q8(const IqLaneW& w, const int8_t*
+         int s = __dp4a(w.w0, x01.x, 0x4B400000);
+         s = __dp4a(w.w1, x01.y, s);
+         const float dot = (__uint_as_float(static_cast<uint32_t>(s)) - 12582912.0f) * (w.s0 * xd.x);
+-        if constexpr (CODE == DC_Q4_K) {
++        if constexpr (CODE == DC_Q4_K || CODE == DC_Q5_K) {
+             return fmaf(-w.s1, xd.y, dot);
+         } else {
+             return dot;
+@@ -725,6 +770,28 @@ __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb,
+             }
+             return fmaf(acc, dl, -ml * xsum);
+         }
++        case DC_Q5_K: {
++            uint8_t sc = 0, mn = 0;
++            iq_k4_sc_min(ib, sb + 4, sc, mn);
++            const float dl = iq_fp16(iq_rd16(sb)) * static_cast<float>(sc);
++            const float ml = iq_fp16(iq_rd16(sb + 2)) * static_cast<float>(mn);
++            const uint32_t mw[2] = {iq_q5k_word(sb, ib, l * 8), iq_q5k_word(sb, ib, l * 8 + 4)};
++            float xsum = 0.0f;
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                acc = fmaf(static_cast<float>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu), xv[k], acc);
++                xsum += xv[k];
++            }
++            return fmaf(acc, dl, -ml * xsum);
++        }
++        case DC_Q6_K: {
++            const float dl = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(sb[192 + 2 * ib + (l >> 1)]));
++            const uint32_t mw[2] = {iq_q6k_word(sb, ib, l * 8), iq_q6k_word(sb, ib, l * 8 + 4)};
++            #pragma unroll
++            for (int k = 0; k < 8; ++k)
++                acc = fmaf(static_cast<float>(static_cast<int8_t>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu)), xv[k], acc);
++            return acc * dl;
++        }
+         case DC_Q8_0: {
+             const uint8_t* blk = sb + ib * 34;
+             const float d = iq_fp16(iq_rd16(blk));
+@@ -960,6 +1027,31 @@ inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcep
+             }
+             return acc;
+         }
++        case DC_Q5_K: {
++            const float d = iq_fp16_h(iq_rd16_h(sb)), dmin = iq_fp16_h(iq_rd16_h(sb + 2));
++            for (int ib = 0; ib < 8; ++ib) {
++                uint8_t sc = 0, mn = 0;
++                iq_k4_sc_min_h(ib, sb + 4, sc, mn);
++                float s = 0.0f, xs = 0.0f;
++                for (int j = 0; j < 32; ++j) {
++                    const uint32_t q = ((sb[48 + ((ib >> 1) << 5) + j] >> (4 * (ib & 1))) & 0x0Fu) | (((sb[16 + j] >> ib) & 1u) << 4);
++                    s += static_cast<float>(q) * x[ib * 32 + j];
++                    xs += x[ib * 32 + j];
++                }
++                acc += d * static_cast<float>(sc) * s - dmin * static_cast<float>(mn) * xs;
++            }
++            return acc;
++        }
++        case DC_Q6_K: {
++            const float d = iq_fp16_h(iq_rd16_h(sb + 208));
++            for (int t = 0; t < 256; ++t) {
++                const int ib = t >> 5, k = ib & 3, half = ib >> 2, p = t & 31;
++                const int lo = (sb[(half << 6) + ((k & 1) << 5) + p] >> (4 * (k >> 1))) & 0x0F;
++                const int hi = (sb[128 + (half << 5) + p] >> (2 * k)) & 3;
++                acc += d * static_cast<float>(static_cast<int8_t>(sb[192 + (t >> 4)])) * static_cast<float>((lo | (hi << 4)) - 32) * x[t];
++            }
++            return acc;
++        }
+         case DC_Q8_0: {
+             for (int ib = 0; ib < 8; ++ib) {
+                 const uint8_t* blk = sb + ib * 34;
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+index 77d005c84..5c3ab785e 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
+     const int nb32 = K >> 5;
+     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
+-                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : (CODE == DC_Q5_K) ? 176 : (CODE == DC_Q6_K) ? 210 : 144;
+ 
+     __shared__ __align__(16) int8_t s_xq[MT][1024];
+     __shared__ __align__(16) float2 s_xd[MT][32];
+@@ -156,6 +156,8 @@ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const
+             case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_Q4_K:         dispatch_mt<DC_Q4_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_Q8_0:         dispatch_mt<DC_Q8_0, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_Q5_K:         dispatch_mt<DC_Q5_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_Q6_K:         dispatch_mt<DC_Q6_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             default: break;
+@@ -173,6 +175,8 @@ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const
+             case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_Q4_K:         dispatch_mt<DC_Q4_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_Q8_0:         dispatch_mt<DC_Q8_0, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_Q5_K:         dispatch_mt<DC_Q5_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_Q6_K:         dispatch_mt<DC_Q6_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_R4_IQ3XXS_32: dispatch_mt<DC_R4_IQ3XXS_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+             case DC_R4_IQ2_32:    dispatch_mt<DC_R4_IQ2_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+@@ -201,7 +205,7 @@ __device__ __forceinline__ void gdp_iq_tile(const uint8_t* __restrict__ base, in
+                                             float (&acc)[MT]) {
+     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
+-                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : (CODE == DC_Q5_K) ? 176 : (CODE == DC_Q6_K) ? 210 : 144;
+     const uint8_t* rowp = base + (size_t)lrow * (size_t)nsb * (size_t)SBB;
+     #pragma unroll
+     for (int u = 0; u < 4; ++u) {
+@@ -317,6 +321,8 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused(
+             case DC_IQ4_XS:       gdp_iq_tile<DC_IQ4_XS, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+             case DC_Q4_K:         gdp_iq_tile<DC_Q4_K, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+             case DC_Q8_0:         gdp_iq_tile<DC_Q8_0, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_Q5_K:         gdp_iq_tile<DC_Q5_K, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_Q6_K:         gdp_iq_tile<DC_Q6_K, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+             case DC_R4_IQ3S_32:   gdp_iq_tile<DC_R4_IQ3S_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+             case DC_R4_IQ3XXS_32: gdp_iq_tile<DC_R4_IQ3XXS_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+             case DC_R4_IQ2_32:    gdp_iq_tile<DC_R4_IQ2_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 6f68fa419..d9033352f 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -239,6 +239,22 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
+             }
+             break;
+         }
++        case DC_Q5_K: {
++            uint8_t sc = 0, mn = 0;
++            iq_k4_sc_min(ib, sb + 4, sc, mn);
++            const float dl = iq_fp16(iq_rd16(sb)) * static_cast<float>(sc), ml = iq_fp16(iq_rd16(sb + 2)) * static_cast<float>(mn);
++            const uint32_t mw[2] = {iq_q5k_word(sb, ib, l * 8), iq_q5k_word(sb, ib, l * 8 + 4)};
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) v[k] = fmaf(dl, static_cast<float>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu), -ml);
++            break;
++        }
++        case DC_Q6_K: {
++            const float dl = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(sb[192 + 2 * ib + (l >> 1)]));
++            const uint32_t mw[2] = {iq_q6k_word(sb, ib, l * 8), iq_q6k_word(sb, ib, l * 8 + 4)};
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) v[k] = dl * static_cast<float>(static_cast<int8_t>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu));
++            break;
++        }
+         case DC_Q8_0: {
+             const uint8_t* blk = sb + ib * 34;
+             const float d = iq_fp16(iq_rd16(blk));
+diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/ncx_pack.cpp
+index 7dddba458..7548c0126 100644
+--- a/engine/src/nemochonk/ncx/ncx_pack.cpp
++++ b/engine/src/nemochonk/ncx/ncx_pack.cpp
+@@ -202,6 +202,8 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
+         case C_R4_IQ3S_32: case C_R4_IQ3XXS_32: case C_R4_IQ2_32:
+         case C_R4_IQ1_32:  case C_R4_IQ2_16:    case C_R4_IQ1_16:
+             return n / 256 * 144;
++        case C_Q5_K:    return n / 256 * 176;
++        case C_Q6_K:    return n / 256 * 210;
+ #endif
+         default: return 0;
+     }
+@@ -482,6 +484,10 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
+         case 0:  return C_F32;
+         case 8:  return C_Q8_0;
+         case 12: return C_Q4_K;
++#if !defined(STRATA_USE_HIP)
++        case 13: return C_Q5_K;
++        case 14: return C_Q6_K;
++#endif
+         case 16: return C_IQ2_XXS;
+         case 17: return C_IQ2_XS;
+         case 18: return C_IQ3_XXS;
+@@ -501,6 +507,10 @@ static const char* ncx_code_name(int c) {
+         case C_BF16: return "BF16";
+         case C_Q8_0: return "Q8_0";
+         case C_Q4_K: return "Q4_K";
++#if !defined(STRATA_USE_HIP)
++        case C_Q5_K: return "Q5_K";
++        case C_Q6_K: return "Q6_K";
++#endif
+         case C_IQ1_S: return "IQ1_S";
+         case C_IQ1_M: return "IQ1_M";
+         case C_IQ2_XXS: return "IQ2_XXS";
+@@ -746,6 +756,11 @@ bool Pack::open_gguf(std::string& err) {
+             } else if (const RawT* eu = find_raw(bp + "ffn_up_exps.weight")) {
+                 const RawT* ed = find_raw(bp + "ffn_down_exps.weight");
+                 if (!ed) { err = "missing ffn_down_exps in " + bp; return false; }
++#if !defined(STRATA_USE_HIP)
++                if (eu->code == C_Q5_K || eu->code == C_Q6_K || ed->code == C_Q5_K || ed->code == C_Q6_K) {
++                    err = "routed experts in Q5_K / Q6_K are not supported (" + bp + ")"; return false;
++                }
++#endif
+                 moe_ids.push_back(b);
+                 add_alias(lp + "shortcut_moe_reader.read_logit", find_raw(bp + "hc_moe_read.weight"));
+                 add_alias(lp + "shortcut_moe_pre_norm.weight", find_raw(bp + "ffn_pre_exp_norm.weight"));
+diff --git a/engine/src/nemochonk/ncx/ncx_pack.hpp b/engine/src/nemochonk/ncx/ncx_pack.hpp
+index f4688536a..880b16833 100644
+--- a/engine/src/nemochonk/ncx/ncx_pack.hpp
++++ b/engine/src/nemochonk/ncx/ncx_pack.hpp
+@@ -49,14 +49,15 @@ enum Code : int {
+     C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
+ #else
+     C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
+-    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
++    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46,
++    C_Q5_K = 47, C_Q6_K = 48  // GGUF K-quants of the trunk (never routed experts)
+ #endif
+ };
+ #if defined(STRATA_USE_HIP)
+ inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
+ #else
+ inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
+-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
++inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_Q6_K; }
+ inline int r4_code_for(int code) {
+     switch (code) {
+         case C_IQ3_S:   return C_R4_IQ3S_32;
+-- 
+2.43.0
+

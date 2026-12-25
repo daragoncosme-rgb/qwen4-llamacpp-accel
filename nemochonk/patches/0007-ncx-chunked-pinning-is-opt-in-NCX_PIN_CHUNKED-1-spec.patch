@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Claude=20=28directed=20by=20David=20Arag=C3=B3n=20Cosme=29?=
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:45:31 +0100
+Subject: [PATCH 7/7] ncx: chunked pinning is opt-in (NCX_PIN_CHUNKED=1); spec
+ reports decode-only speed
+
+Pieces made prefill 18-24% faster and decode 9-12% slower on an RTX 3060, and are ignored with --dmtp5-device.
+"spec" now prints GEN and MTP lines without the prefill time.
+---
+ engine/src/nemochonk/ncx/ncx_dmtp.inc |  1 +
+ engine/src/nemochonk/ncx/ncx_main.cu  | 10 ++++++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 3f5350268..9bdbdb7eb 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -784,6 +784,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
+     }
+     if (use_spec) mtp_begin_request(prompt.data(), Pn);
+     int y_cur = argmax_row0();
++    t_gen0 = now_s();
+     out.push_back(y_cur);
+     if (!use_spec) {
+         while ((int)out.size() < max_new && y_cur != EOS) {
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index c7804c90e..36efca9dc 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -1690,6 +1690,7 @@ struct Engine {
+     // Only token ids and trunk hidden rows (6 KiB each) cross the bus; the ring positions live here and are handed over on every call.
+     Engine* dr = nullptr;
+     int dr_dev = -1;          // requested device, -1 = the MTP block runs on this card
++    double t_gen0 = 0;        // spec_generate: when the prefill was done
+     int mtp_hot_force = 0;    // > 0: number of resident MTP experts, whatever the card size
+     bf16* h_x = nullptr;      // pinned [128, H]
+     bf16* d_xh_dr = nullptr;  // [128, H] on the drafter card
+@@ -3028,10 +3029,11 @@ void Engine::setup_experts() {
+ #if defined(_WIN32) && !defined(STRATA_USE_HIP)
+             // Windows refuses one large pinned block (seen on a 32 GB PC: 5.9 GiB fails with 25 GiB free) but accepts the same total in
+             // 512 MiB pieces. One contiguous range is reserved and registered piece by piece; no expert crosses a piece, and the guard
+-            // gap keeps two experts of different pieces from being merged into one copy. NCX_PIN_CHUNKED=0 turns this off.
++            // gap keeps two experts of different pieces from being merged into one copy. NCX_PIN_CHUNKED=1 turns this on: on an RTX 3060 it made
++            // prefill 18-24% faster and decode 9-12% slower, and a second card (--dmtp5-device) could then not be opened.
+             constexpr uint64_t PIN_CH = 512ull << 20, PIN_GUARD = 4096;
+             const char* pce = std::getenv("NCX_PIN_CHUNKED");
+-            if (!(pce && std::atoi(pce) == 0) && budget >= (1ull << 30)) {
++            if (pce && std::atoi(pce) != 0 && dr_dev < 0 && budget >= (1ull << 30)) {
+                 offsets.assign(total_experts, -1);
+                 for (int g : ram_order) {
+                     const uint64_t b = pack.experts[(size_t)g].bytes;
+@@ -6380,6 +6382,7 @@ int main(int argc, char** argv) {
+             double t0 = now_s();
+             e.spec_generate(ids, gen, o1, false);
+             double t1 = now_s();
++            const double dp = t1 - e.t_gen0;
+             e.mtp.cycles = e.mtp.drafted = e.mtp.accepted = e.mtp.emitted = 0;
+             e.mtp.t_draft = e.mtp.t_verify = e.mtp.t_post = 0;
+             e.pacc.clear();
+@@ -6387,6 +6390,9 @@ int main(int argc, char** argv) {
+             e.spec_generate(ids, gen, o2, true);
+             if (e.prof) { std::fprintf(stderr, "[prof] DMTP5 run of %s: per cycle (%llu cycles)\n", id.c_str(), (unsigned long long)e.mtp.cycles); e.pprint((int)std::max<uint64_t>(1, e.mtp.cycles)); }
+             double t2 = now_s();
++            const double ds = t2 - e.t_gen0;
++            std::printf("GEN %s prefill %zu tok %.3fs | decode %zu tok %.3fs (%.2f tok/s) : plain\n", id.c_str(), ids.size(), t1 - t0 - dp, o1.size(), dp, (o1.size() - 1) / std::max(1e-9, dp));
++            std::printf("MTP %s prefill %zu tok %.3fs | decode %zu tok %.3fs (%.2f tok/s)\n", id.c_str(), ids.size(), t2 - t1 - ds, o2.size(), ds, (o2.size() - 1) / std::max(1e-9, ds));
+             size_t k = 0;
+             while (k < o1.size() && k < o2.size() && o1[k] == o2[k]) ++k;
+             tp += t1 - t0; ts += t2 - t1; ntp += o1.size(); nts += o2.size(); same += k; cmp += std::min(o1.size(), o2.size());
+-- 
+2.43.0
+

@@ -14,6 +14,7 @@ This repository contains:
   Windows and Linux ([scripts/](scripts));
 * **a dual engine for Windows**: one `llama-server.exe` that starts llama.cpp or [Strata](https://github.com/Niko1221/Strata) with the same
   command line and the same API ([docs/DUAL-ENGINE.md](docs/DUAL-ENGINE.md));
+* **a faster NemoChonk engine**: 7 patches for Strata, with all the measurements ([nemochonk/](nemochonk));
 * **the tuning guide**: every setting we changed, why it matters and what it gave, with the measurements
   ([docs/TUNING.md](docs/TUNING.md));
 * **benchmark scripts** for one chat and for several agents at once, and a tool that chooses which MoE layers to keep in RAM
@@ -35,6 +36,21 @@ Context 38,928 tokens, KV cache q8_0.
 | All experts on GPU, RTX 3060 first, `-ts 90,10`, MTP n-max 2 | Vulkan | 18.8 | 327 | 18.9 |
 | RTX 3060 alone, `-ncmoe 6`, no MTP | CUDA | 51.8 | 1081 | 51.3 |
 | **RTX 3060 + MTP head on a GTX 1650**, `-ncmoe 7`, n-max 2 | **CUDA** | **59.4** | **984** | **62.2** |
+
+### Update (25 December 2026): NemoChonk-Nano-95B on the same RTX 3060
+
+A 95B model on a 12 GB card, with 245,760 tokens of context: seven patches for the NemoChonk engine of [Strata](https://github.com/Niko1221/Strata).
+Median of 5 passes, KV q8_0:
+
+| | tok/s |
+|---|---|
+| The model loads (patch 1) | 34.9 |
+| + IQ1_S experts on the SIMD kernel | 47.2 |
+| + aligned loads | 49.7 |
+| **+ MTP drafter on a GTX 1650** | **53.9** |
+
+With the context full (245,000 tokens, no MTP) it still generates at 45 tok/s. Measured with the engine's own commands; the chat server is not tested yet.
+Patches, scripts, logs and what did not work: [nemochonk/](nemochonk).
 
 ### Update (23 December 2026): two engines behind one `llama-server.exe`
 

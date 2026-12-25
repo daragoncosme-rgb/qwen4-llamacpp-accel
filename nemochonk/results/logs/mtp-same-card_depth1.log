@@ -1,0 +1,36 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=245760, kv=q8_0 from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 21.70 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH NVIDIA GeForce RTX 3060: sm_86, 28 SMs, L2 2 MiB, VRAM 12.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.69 + state 0.04 (kv_max 1.46 elastic) + scratch 1.29 + experts 4.82 (pool 2701) = 11.39 GiB of budget 11.76 GiB
+[ncx] trunk uploaded: 2.84 GiB in 1.6s
+[ncx] host link 17.5 GB/s (pinned H2D): CPU experts explicit (6 threads)
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] pinned RAM tier: 14.00 GiB in 512 MiB pieces
+[ncx] split miss policy: cpu_max_pinned=12 cpu_max_pageable=12 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 2382 exact-size hot slots + 128 scratch x 1.83 MiB (3.79 GiB VRAM, elastic VMM), pinned RAM 14.00 GiB, pageable RAM 6.75 GiB, seeded 2382 hot experts in 29.6s
+[ncx] READY: trunk 2.84 GiB + experts 3.79 GiB (pool) + state 0.03 GiB; GPU used 9.08 GiB of 12.00 GiB (plan 11.39 GiB, delta -2363 MiB); load 31.3s
+[ncx] GGUF opened: 41 blocks (1 MoE x 512 experts = 1.59 GiB packed experts, routing prior: uniform fallback)
+[ncx] DMTP-5 loaded: 512/512 experts (1632.0 MiB, top_k=10, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (32 GDP layers, 9.0 MiB), total delta 1784.0 MiB (1.742 GiB) in 1.9s
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.87 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 46: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.87 GiB
+[ncx] grouped prefill experts active on GPU0 (INT8 mma fused)
+SPEC csharp             plain 128 tok 3.965s (32.3 t/s) | dmtp5 128 tok 3.094s (41.4 t/s) | same prefix 125/128 | cycles 88 drafted 88 accepted 39 tau 1.44
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 45: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+SPEC explica            plain 128 tok 3.266s (39.2 t/s) | dmtp5 128 tok 3.112s (41.1 t/s) | same prefix 107/128 | cycles 90 drafted 90 accepted 37 tau 1.41
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 71: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+SPEC razona             plain 128 tok 3.422s (37.4 t/s) | dmtp5 128 tok 2.933s (43.6 t/s) | same prefix 62/128 | cycles 75 drafted 75 accepted 53 tau 1.71
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 10.83 GiB
+[kv] pos 66: mapped 0.047 GiB of 1.47 GiB reserved; device used 10.88 GiB
+SPEC refactor           plain 128 tok 3.484s (36.7 t/s) | dmtp5 128 tok 3.048s (42.0 t/s) | same prefix 95/128 | cycles 78 drafted 78 accepted 49 tau 1.63
+SPEC phases of the last prompt: draft 1.3 ms, verify 31.4 ms, post 0.1 ms per cycle (78 cycles)
+SPEC TOTAL plain 36.2 tok/s, dmtp5 42.0 tok/s (x1.16), prefix agreement 76.0%

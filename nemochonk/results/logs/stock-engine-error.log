@@ -1,0 +1,2 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=8192, kv=bf16)
+open NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf: unsupported gguf dtype 13 for output.weight

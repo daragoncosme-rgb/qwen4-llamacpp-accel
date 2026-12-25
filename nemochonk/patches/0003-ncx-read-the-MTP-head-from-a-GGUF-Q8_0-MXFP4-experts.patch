@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Claude=20=28directed=20by=20David=20Arag=C3=B3n=20Cosme=29?=
+ <daragoncosme-rgb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:45:30 +0100
+Subject: [PATCH 3/7] ncx: read the MTP head from a GGUF (Q8_0 + MXFP4 experts)
+
+---
+ engine/src/nemochonk/ncx/ncx_dmtp.inc | 41 ++++++++++++++++++++++++---
+ engine/src/nemochonk/ncx/ncx_main.cu  |  2 ++
+ engine/src/nemochonk/ncx/ncx_pack.cpp | 33 +++++++++++++++++++--
+ 3 files changed, 70 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index 5405366e2..6b5572705 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -73,7 +73,10 @@ bool Engine::load_dmtp(const std::string& path) {
+     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
+     m.norm_out = up_bf16("mtp_norm.weight", 1, H);
+     // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
+-    {
++    if (m.pack.is_gguf) {  // already split by the GGUF loader, kept in Q8_0
++        m.lin_e = up_q("mtp_linear_e.weight", H, H);
++        m.lin_h = up_q("mtp_linear_h.weight", H, H);
++    } else {
+         QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
+         if (!lin_full.q || !lin_full.sc) {
+             std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
+@@ -119,6 +122,27 @@ bool Engine::load_dmtp(const std::string& path) {
+     // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
+     // Hot-64 MXFP4-only MTP experts (~204 MiB instead of 939 MiB, zero S2_E8P / FWHT in MTP)
+     int n_loaded_exp = 0;
++    // One MTP expert as the slab the kernels read. GGUF MXFP4: 17-byte blocks (scale, 16 bytes with weights 0..15 low / 16..31 high)
++    // become [packed rows, consecutive weights per byte][scale rows].
++    auto read_mtp_expert = [&](const ncx::Expert& x, uint8_t* dst) -> bool {
++        if (!m.pack.is_gguf) return m.pack.pread_all(dst, x.off, x.bytes);
++        if (x.c1 != ncx::C_MXFP4 || x.c2 != ncx::C_MXFP4) { std::fprintf(stderr, "MTP GGUF: only MXFP4 experts are supported\n"); return false; }
++        std::vector<uint8_t> raw((size_t)std::max(x.w1_raw_bytes, x.w2_raw_bytes));
++        auto conv = [&](uint64_t off, uint32_t nbytes, uint8_t* d) {
++            if (!m.pack.pread_all(raw.data(), off, nbytes)) return false;
++            const size_t nb = nbytes / 17;
++            for (size_t b = 0; b < nb; ++b) {
++                const uint8_t* s = raw.data() + b * 17;
++                d[nb * 16 + b] = s[0];
++                for (int j = 0; j < 8; ++j) {
++                    d[b * 16 + j]     = (uint8_t)((s[1 + 2 * j] & 15u) | ((s[2 + 2 * j] & 15u) << 4));
++                    d[b * 16 + 8 + j] = (uint8_t)((s[1 + 2 * j] >> 4) | (s[2 + 2 * j] & 0xF0u));
++                }
++            }
++            return true;
++        };
++        return conv(x.off, x.w1_raw_bytes, dst) && conv(x.w2_file_off, x.w2_raw_bytes, dst + x.w2off);
++    };
+     size_t mtp_exp_bytes = 0;
+     {
+         if (m.pack.experts.size() != (size_t)NEXP) {
+@@ -161,7 +185,7 @@ bool Engine::load_dmtp(const std::string& path) {
+                 const int e = keep[k];
+                 const ncx::Expert& x = m.pack.experts[(size_t)e];
+                 hb.resize(x.bytes);
+-                if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
++                if (!read_mtp_expert(x, hb.data())) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                 CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                 uint16_t fl = x.flags;
+                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+@@ -182,7 +206,16 @@ bool Engine::load_dmtp(const std::string& path) {
+             mtp_exp_bytes = (size_t)n4;
+             const size_t CH = 128ull << 20;
+             std::vector<uint8_t> hb;
+-            for (uint64_t o = 0; o < n4; o += CH) {
++            uint64_t go = 0;
++            if (m.pack.is_gguf) for (size_t i = 0; i < tab.size(); ++i) {
++                const ncx::Expert& x = m.pack.experts[i];
++                hb.resize(x.bytes);
++                if (!read_mtp_expert(x, hb.data())) { std::fprintf(stderr, "MTP expert read failed\n"); return false; }
++                CK(cudaMemcpy(m.d_sec4 + go, hb.data(), x.bytes, cudaMemcpyHostToDevice));
++                tab[i].base = m.d_sec4 + go;
++                go += x.bytes;
++            }
++            else for (uint64_t o = 0; o < n4; o += CH) {
+                 const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
+                 hb.resize(n);
+                 if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+@@ -193,7 +226,7 @@ bool Engine::load_dmtp(const std::string& path) {
+                 uint16_t fl = x.flags;
+                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+                 if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+-                tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
++                if (!m.pack.is_gguf) tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
+                 tab[i].w2off = x.w2off;
+                 tab[i].c1 = x.c1;
+                 tab[i].c2 = x.c2;
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index e1439c86a..999271f39 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -5959,6 +5959,8 @@ int main(int argc, char** argv) {
+         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
+         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
+         e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
++        if (dmtp_path.size() > 5 && dmtp_path.compare(dmtp_path.size() - 5, 5, ".gguf") == 0)
++            e.mtp_gib_plan = 0.17 + (double)((hot_req > 0 && hot_req < NEXP) ? hot_req : NEXP) * 3342336.0 / 1073741824.0;
+     }
+     if (cmd == "longctx") {
+         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
+diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/ncx_pack.cpp
+index 7548c0126..ee59d80cf 100644
+--- a/engine/src/nemochonk/ncx/ncx_pack.cpp
++++ b/engine/src/nemochonk/ncx/ncx_pack.cpp
+@@ -497,6 +497,9 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
+         case 23: return C_IQ4_XS;
+         case 29: return C_IQ1_M;
+         case 30: return C_BF16;
++#if !defined(STRATA_USE_HIP)
++        case 39: return C_MXFP4;  // 17-byte blocks in the file; only the MTP loader converts them (load_dmtp)
++#endif
+         default: return 0;
+     }
+ }
+@@ -615,6 +618,9 @@ bool Pack::open_gguf(std::string& err) {
+         if (t.off + t.bytes > size) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+     }
+ 
++    for (const auto& t : raws)
++        if (t.code == C_MXFP4 && t.name.find("_exps.") == std::string::npos) { err = "unsupported gguf dtype 39 for " + t.name; return false; }
++
+     auto find_raw = [&](const std::string& n) -> const RawT* {
+         auto it = rmap.find(n);
+         return it == rmap.end() ? nullptr : &raws[(size_t)it->second];
+@@ -649,6 +655,7 @@ bool Pack::open_gguf(std::string& err) {
+         tensors.push_back(std::move(t));
+     };
+     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
++        if (!r && dst_name.compare(0, 11, "mtp_layers.") == 0) return true;  // the MTP block has plain residuals
+         if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
+         std::vector<uint8_t> buf(12);
+         const float* m = reinterpret_cast<const float*>(map + r->off);
+@@ -686,8 +693,27 @@ bool Pack::open_gguf(std::string& err) {
+     sec_len[4] = 0;
+     for (int b = 0; b < n_blocks; ++b) {
+         const std::string bp = "blk." + std::to_string(b) + ".";
+-        const std::string lp = "layers." + std::to_string(b) + ".";
+-        layer_ids.push_back(b);
++        const RawT* eh = find_raw(bp + "nextn.eh_proj.weight");  // MTP block of a standalone mtp-*.gguf
++        const std::string lp = eh ? std::string("mtp_layers.0.") : "layers." + std::to_string(b) + ".";
++        if (eh) {
++            if (eh->code != C_Q8_0 || eh->dims.size() < 2 || eh->dims[0] != 6144 || eh->dims[1] != 3072) {
++                err = "MTP eh_proj must be Q8_0 [6144, 3072]"; return false;
++            }
++            add_alias("mtp_norm_e.weight", find_raw(bp + "nextn.enorm.weight"));
++            add_alias("mtp_norm_h.weight", find_raw(bp + "nextn.hnorm.weight"));
++            add_alias("mtp_norm.weight", find_raw(bp + "nextn.shared_head_norm.weight"));
++            // columns [0, 3072) act on the embedding, [3072, 6144) on the hidden state: split on Q8_0 block borders
++            const size_t half = 96 * 34;
++            std::vector<uint8_t> we(3072 * half), wh(3072 * half);
++            for (size_t r = 0; r < 3072; ++r) {
++                std::memcpy(we.data() + r * half, map + eh->off + r * 2 * half, half);
++                std::memcpy(wh.data() + r * half, map + eh->off + r * 2 * half + half, half);
++            }
++            add_synth("mtp_linear_e.weight", C_Q8_0, {3072, 3072}, std::move(we));
++            add_synth("mtp_linear_h.weight", C_Q8_0, {3072, 3072}, std::move(wh));
++        } else {
++            layer_ids.push_back(b);
++        }
+ 
+         if (const RawT* an = find_raw(bp + "attn_norm.weight")) {
+             add_alias(lp + "attention_norm.weight", an);
+@@ -756,6 +782,9 @@ bool Pack::open_gguf(std::string& err) {
+             } else if (const RawT* eu = find_raw(bp + "ffn_up_exps.weight")) {
+                 const RawT* ed = find_raw(bp + "ffn_down_exps.weight");
+                 if (!ed) { err = "missing ffn_down_exps in " + bp; return false; }
++#if !defined(STRATA_USE_HIP)
++                if (!eh && (eu->code == C_MXFP4 || ed->code == C_MXFP4)) { err = "MXFP4 routed experts are only supported in an MTP GGUF (" + bp + ")"; return false; }
++#endif
+ #if !defined(STRATA_USE_HIP)
+                 if (eu->code == C_Q5_K || eu->code == C_Q6_K || ed->code == C_Q5_K || ed->code == C_Q6_K) {
+                     err = "routed experts in Q5_K / Q6_K are not supported (" + bp + ")"; return false;
+-- 
+2.43.0
+
